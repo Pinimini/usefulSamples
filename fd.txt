@@ -1,113 +1,100 @@
-public Mono<ActionCollectionDto> getActions(
-        String authorization,
-        List<String> types
-) {
-    return Mono.defer(() -> {
-        Set<String> allowedTypes = Set.of(
-                DOC_TYPE_CASHOUT,
-                DOC_TYPE_CASHIN,
-                FLAG,
-                HINT
+Отлично, теперь архитектура полностью понятна. В вашем проекте используется самописная обертка KasencMonitoringService, которая принимает List<KasencMonitoringTag>.
+Чтобы решить задачу по стандартам вашего проекта, вам нужно предварительно зарегистрировать в конструкторе BankCashBizMonitoring все возможные комбинации «Тип документа + Статус» через List.of(new KasencMonitoringTag(...), new KasencMonitoringTag(...)), а в шедулере обнулять их перед обновлением.
+Ниже — готовая пошаговая реализация на примере расходных документов (Cashout). Для приходных (Cashin) всё делается зеркально.
+
+1. Создайте DTO для статистики с двумя полями
+
+По аналогии с BankCashCashoutStatusStatistics, создайте класс (или record), куда JPA будет складывать результат группировки:
+java
+public record BankCashCashoutTypeAndStatusStatistics(
+        DocumentType documentType, // замените на реальный тип поля из сущности Cashout
+        CashoutStatus status,
+        Long count
+) {}
+Используйте код с осторожностью.
+
+2. Добавьте запрос с фильтром с начала суток в CashoutRepository
+
+В запросе обязательно нужно отфильтровать записи по дате создания (>= startOfDay) и сгруппировать по двум полям:
+java
+@Query("SELECT new ru.vtb.business.regular.kasenc.bizmetrics.monitoring.bankcash.BankCashCashoutTypeAndStatusStatistics(a.documentType, a.status, COUNT(a)) " +
+       "FROM Cashout a " +
+       "WHERE a.createdTimestamp >= :startOfDay " +
+       "GROUP BY a.documentType, a.status")
+List<BankCashCashoutTypeAndStatusStatistics> findDailyCashoutTypeAndStatusCount(@Param("startOfDay") Date startOfDay);
+Используйте код с осторожностью.
+(Примечание: проверьте точное название поля типа документа и даты в сущности Cashout — в вашем методе выше используется Date для createdTimestamp).
+
+3. Добавьте метод сбора в BankCashBizStatsCollector
+
+Используйте record в качестве ключа Map, чтобы удобно сопоставлять данные в мониторинге:
+java
+public record DocTypeStatusKey(String docType, String status) {}
+
+public Map<DocTypeStatusKey, Long> getDailyCashoutByTypeAndStatus() {
+    // Получаем начало текущих суток по Москве (или системной таймзоне)
+    Date startOfDay = Date.from(LocalDate.now(ZoneId.of("Europe/Moscow"))
+            .atStartOfDay(ZoneId.of("Europe/Moscow"))
+            .toInstant());
+
+    return cashoutRepository.findDailyCashoutTypeAndStatusCount(startOfDay).stream()
+            .collect(Collectors.toMap(
+                    t -> new DocTypeStatusKey(
+                            t.documentType().name(),
+                            t.status().getCashoutStatusCode().name()
+                    ),
+                    BankCashCashoutTypeAndStatusStatistics::count
+            ));
+}
+Используйте код с осторожностью.
+
+4. Зарегистрируйте метрику с двумя тегами в BankCashBizMonitoring
+
+
+В полях класса:
+
+java
+private final Map<DocTypeStatusKey, KasencAtomicLongGauge> dailyCashoutsCountByTypeAndStatus;
+Используйте код с осторожностью.
+
+В конструкторе BankCashBizMonitoring:
+
+Переберите вложенным циклом все типы документов и все статусы, передав список из двух тегов в registerAtomicLongGauge:
+java
+dailyCashoutsCountByTypeAndStatus = new HashMap<>();
+for (DocumentType docType : DocumentType.values()) {
+    for (CashoutStatusCode status : CashoutStatusCode.values()) {
+        KasencAtomicLongGauge counter = monitoringService.registerAtomicLongGauge(
+                "cashout_daily_count", // уточните точное имя метрики в анкете по ссылке в задаче
+                List.of(
+                        new KasencMonitoringTag("document_type", docType.name()),
+                        new KasencMonitoringTag("status", status.name())
+                )
         );
-
-        if (types == null || types.isEmpty()) {
-            return Mono.error(
-                    new IllegalArgumentException("Список типов action не должен быть пустым")
-            );
-        }
-
-        boolean hasInvalidType = types.stream()
-                .anyMatch(type -> type == null || !allowedTypes.contains(type));
-
-        if (hasInvalidType) {
-            return Mono.error(
-                    new IllegalArgumentException("Передан неизвестный тип action")
-            );
-        }
-
-        Set<String> requestedTypes = new HashSet<>(types);
-
-        return bankApiBankCashClient.searchActions(authorization)
-                .switchIfEmpty(Mono.error(
-                        new IllegalStateException("Пустое тело справочника actions")
-                ))
-                .flatMap(response -> {
-                    if (response.getActions() == null) {
-                        return Mono.error(
-                                new IllegalStateException("Отсутствует actions")
-                        );
-                    }
-
-                    List<ActionDto> active = response.getActions().stream()
-                            .filter(action -> Boolean.TRUE.equals(action.getIsActive()))
-                            .toList();
-
-                    if (active.isEmpty()) {
-                        return Mono.error(actionTodo(
-                                "Пустой активный справочник: ошибка или пустой ответ"
-                        ));
-                    }
-
-                    if (requestedTypes.contains(DOC_TYPE_CASHOUT)
-                            && active.stream().noneMatch(
-                                    action -> DOC_TYPE_CASHOUT.equals(action.getType()))) {
-                        return Mono.error(actionTodo(
-                                "Нет расходных документов: ошибка или только FLAG/HINT"
-                        ));
-                    }
-
-                    List<ActionDto> actions = active.stream()
-                            .filter(action ->
-                                    matchesActionType(action.getType(), requestedTypes))
-                            .toList();
-
-                    if (actions.isEmpty()) {
-                        return Mono.just(
-                                ActionCollectionDto.builder()
-                                        .actions(List.of())
-                                        .build()
-                        );
-                    }
-
-                    return bankApiBankCashClient.obtainClientSelected(authorization)
-                            .switchIfEmpty(Mono.error(
-                                    new IllegalStateException(
-                                            "Пустой ответ выбранного клиента")
-                            ))
-                            .flatMap(client ->
-                                    evaluateActions(authorization, actions, client));
-                });
-    });
-}
-
-
-
-
-
-
-
-
-
-
-ююююююююююююююююю
-
-
-private boolean matchesActionType(
-        String actualType,
-        Set<String> requestedTypes
-) {
-    if (requestedTypes.contains(actualType)) {
-        return true;
+        dailyCashoutsCountByTypeAndStatus.put(new DocTypeStatusKey(docType.name(), status.name()), counter);
     }
-
-    boolean documentsRequested =
-            requestedTypes.contains(DOC_TYPE_CASHOUT)
-                    || requestedTypes.contains(DOC_TYPE_CASHIN);
-
-    return documentsRequested
-            && (FLAG.equals(actualType) || HINT.equals(actualType));
 }
+Используйте код с осторожностью.
 
+В методе schedulingTask():
 
+Перед тем как проставлять новые значения из БД, обязательно сбросьте все счетчики этой метрики в 0, чтобы при наступлении новых суток старые значения обнулились:
+java
+// 1. Сбрасываем старые значения в 0 (решает проблему сброса каждые сутки)
+dailyCashoutsCountByTypeAndStatus.values().forEach(gauge -> gauge.set(0L));
 
+// 2. Получаем свежую статистику за текущие сутки и обновляем нужные теги
+Map<DocTypeStatusKey, Long> dailyCashoutStats = bankCashBizStatsCollector.getDailyCashoutByTypeAndStatus();
+dailyCashoutStats.forEach((key, count) -> {
+    KasencAtomicLongGauge gauge = dailyCashoutsCountByTypeAndStatus.get(key);
+    if (gauge != null) {
+        gauge.set(count);
+    }
+});
+Используйте код с осторожностью.
 
+На что обратить внимание перед сдачей задачи:
+
+1. Анкета в задаче: В описании задачи на скриншоте есть ссылка на Confluence (Анкета: https://inno.local). Обязательно сверьте оттуда точные названия имени метрики и имен тегов (например, type или document_type).
+2. Тип документа в сущности: Если documentType в сущности Cashout — это не Enum, а связанная сущность (как CashoutStatus -> CashoutStatusCode) или строка, поправьте получение имени в запросе и методе getDailyCashoutByTypeAndStatus().
+Если пришлёте скриншот сущности Cashout.java (или Cashin.java), я проверю названия полей и типов данных, чтобы код скомпилировался без ошибок с первого раза.
