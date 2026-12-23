@@ -1,100 +1,842 @@
-Отлично, теперь архитектура полностью понятна. В вашем проекте используется самописная обертка KasencMonitoringService, которая принимает List<KasencMonitoringTag>.
-Чтобы решить задачу по стандартам вашего проекта, вам нужно предварительно зарегистрировать в конструкторе BankCashBizMonitoring все возможные комбинации «Тип документа + Статус» через List.of(new KasencMonitoringTag(...), new KasencMonitoringTag(...)), а в шедулере обнулять их перед обновлением.
-Ниже — готовая пошаговая реализация на примере расходных документов (Cashout). Для приходных (Cashin) всё делается зеркально.
+В вашем случае я бы **однозначно делал сравнение на уровне PostgreSQL, а в Java возвращал только выявленные расхождения**. Особенно с учётом того, что обе схемы находятся в одной БД и имеют идентичную структуру таблиц.
 
-1. Создайте DTO для статистики с двумя полями
+Причём я бы предусмотрел возможность видеть не только факт расхождения, но и конкретные поля, в которых отличаются значения.
 
-По аналогии с BankCashCashoutStatusStatistics, создайте класс (или record), куда JPA будет складывать результат группировки:
-java
-public record BankCashCashoutTypeAndStatusStatistics(
-        DocumentType documentType, // замените на реальный тип поля из сущности Cashout
-        CashoutStatus status,
-        Long count
-) {}
-Используйте код с осторожностью.
+## 1. Какие есть варианты реализации
 
-2. Добавьте запрос с фильтром с начала суток в CashoutRepository
+| Критерий | Сравнение в Java | Сравнение в БД |
+|---|---|---|
+| Передача данных по сети | Все записи обеих схем | Только расхождения |
+| Потребление памяти JVM | Высокое при больших объёмах | Минимальное при потоковом чтении |
+| Нагрузка на GC | Высокая при загрузке всех объектов | Низкая |
+| Скорость на больших объёмах | Обычно ниже | Обычно выше |
+| Согласованность данных | Нужно контролировать транзакции | Можно обеспечить одной транзакцией |
+| Сложность реализации | Маппинг, коллекции, компараторы | SQL-запросы |
+| Масштабируемость | Зависит от реализации и памяти | Оптимизатор PostgreSQL |
 
-В запросе обязательно нужно отфильтровать записи по дате создания (>= startOfDay) и сгруппировать по двум полям:
-java
-@Query("SELECT new ru.vtb.business.regular.kasenc.bizmetrics.monitoring.bankcash.BankCashCashoutTypeAndStatusStatistics(a.documentType, a.status, COUNT(a)) " +
-       "FROM Cashout a " +
-       "WHERE a.createdTimestamp >= :startOfDay " +
-       "GROUP BY a.documentType, a.status")
-List<BankCashCashoutTypeAndStatusStatistics> findDailyCashoutTypeAndStatusCount(@Param("startOfDay") Date startOfDay);
-Используйте код с осторожностью.
-(Примечание: проверьте точное название поля типа документа и даты в сущности Cashout — в вашем методе выше используется Date для createdTimestamp).
+Если у вас, например, миллион записей в каждой схеме, а расхождений всего 100, то нет смысла передавать два миллиона записей в Java ради поиска этих 100.
 
-3. Добавьте метод сбора в BankCashBizStatsCollector
+## 2. Как можно сравнивать на уровне PostgreSQL
 
-Используйте record в качестве ключа Map, чтобы удобно сопоставлять данные в мониторинге:
-java
-public record DocTypeStatusKey(String docType, String status) {}
+По вашим скриншотам вижу шесть таблиц:
 
-public Map<DocTypeStatusKey, Long> getDailyCashoutByTypeAndStatus() {
-    // Получаем начало текущих суток по Москве (или системной таймзоне)
-    Date startOfDay = Date.from(LocalDate.now(ZoneId.of("Europe/Moscow"))
-            .atStartOfDay(ZoneId.of("Europe/Moscow"))
-            .toInstant());
+- `representative`
+- `representative_account`
+- `representative_permission`
+- `representative_role`
+- `representative_super_role`
+- `representative_permission_role2superrole`
 
-    return cashoutRepository.findDailyCashoutTypeAndStatusCount(startOfDay).stream()
-            .collect(Collectors.toMap(
-                    t -> new DocTypeStatusKey(
-                            t.documentType().name(),
-                            t.status().getCashoutStatusCode().name()
-                    ),
-                    BankCashCashoutTypeAndStatusStatistics::count
-            ));
+Есть несколько вариантов сравнения.
+
+### Вариант №1. EXCEPT — самый простой
+
+PostgreSQL позволяет получить разницу между двумя наборами данных.
+
+Например, для таблицы `representative`:
+
+```sql
+SELECT
+    id,
+    person_id,
+    organization_id,
+    relation_type,
+    member_sign_lock,
+    guid
+FROM credentials.representative
+
+EXCEPT
+
+SELECT
+    id,
+    person_id,
+    organization_id,
+    relation_type,
+    member_sign_lock,
+    guid
+FROM cash_console.representative;
+```
+
+Запрос вернёт записи из `credentials`, для которых нет полностью идентичных записей в `cash_console`.
+
+Для обратной проверки нужно поменять схемы местами.
+
+Можно объединить обе проверки:
+
+```sql
+SELECT 'ONLY_IN_CREDENTIALS' AS diff_type, t.*
+FROM (
+    SELECT id, person_id, organization_id,
+           relation_type, member_sign_lock, guid
+    FROM credentials.representative
+
+    EXCEPT
+
+    SELECT id, person_id, organization_id,
+           relation_type, member_sign_lock, guid
+    FROM cash_console.representative
+) t
+
+UNION ALL
+
+SELECT 'ONLY_IN_CASH_CONSOLE' AS diff_type, t.*
+FROM (
+    SELECT id, person_id, organization_id,
+           relation_type, member_sign_lock, guid
+    FROM cash_console.representative
+
+    EXCEPT
+
+    SELECT id, person_id, organization_id,
+           relation_type, member_sign_lock, guid
+    FROM credentials.representative
+) t;
+```
+
+**Плюсы:**
+
+- Простая реализация.
+- Корректная обработка `NULL`.
+- Не нужно писать условия сравнения каждого поля.
+
+**Минусы:**
+
+- Если у одной записи изменилось одно поле, она попадёт в результат дважды.
+- Нельзя сразу отличить изменение записи от удаления и добавления.
+- Не видно, какое именно поле отличается.
+
+Для первичной проверки подходит отлично. Для полноценной сверки полномочий я бы выбрал следующий вариант.
+
+---
+
+## 3. Вариант №2. FULL OUTER JOIN + IS DISTINCT FROM — рекомендую
+
+Этот вариант позволит классифицировать расхождения по трём типам.
+
+| Тип расхождения | Значение |
+|---|---|
+| `MISSING_IN_CASH_CONSOLE` | Запись есть в основном источнике, но отсутствует в снапшоте |
+| `EXTRA_IN_CASH_CONSOLE` | В снапшоте есть лишняя запись |
+| `MODIFIED` | Запись есть в обеих схемах, но отличаются значения |
+
+### Пример для representative
+
+```sql
+SELECT
+    COALESCE(c.id, s.id) AS entity_id,
+
+    CASE
+        WHEN c.id IS NULL
+            THEN 'EXTRA_IN_CASH_CONSOLE'
+        WHEN s.id IS NULL
+            THEN 'MISSING_IN_CASH_CONSOLE'
+        ELSE 'MODIFIED'
+    END AS diff_type,
+
+    c.person_id        AS credentials_person_id,
+    s.person_id        AS snapshot_person_id,
+
+    c.organization_id  AS credentials_organization_id,
+    s.organization_id  AS snapshot_organization_id,
+
+    c.relation_type    AS credentials_relation_type,
+    s.relation_type    AS snapshot_relation_type,
+
+    c.member_sign_lock AS credentials_member_sign_lock,
+    s.member_sign_lock AS snapshot_member_sign_lock,
+
+    c.guid             AS credentials_guid,
+    s.guid             AS snapshot_guid
+
+FROM credentials.representative c
+
+FULL OUTER JOIN cash_console.representative s
+    ON c.id = s.id
+
+WHERE c.id IS NULL
+   OR s.id IS NULL
+   OR ROW(
+        c.person_id,
+        c.organization_id,
+        c.relation_type,
+        c.member_sign_lock,
+        c.guid
+   ) IS DISTINCT FROM ROW(
+        s.person_id,
+        s.organization_id,
+        s.relation_type,
+        s.member_sign_lock,
+        s.guid
+   );
+```
+
+### Почему именно IS DISTINCT FROM?
+
+Потому что у вас много nullable-полей.
+
+Обычный оператор `<>` может пропустить расхождения при наличии `NULL`.
+
+| Значение 1 | Значение 2 | `<>` | `IS DISTINCT FROM` |
+|---|---|---|---|
+| `true` | `false` | TRUE | TRUE |
+| `true` | `true` | FALSE | FALSE |
+| `NULL` | `true` | NULL | TRUE |
+| `NULL` | `NULL` | NULL | FALSE |
+
+При этом PostgreSQL позволяет сравнить сразу целую строку через `ROW(...)`, что очень удобно в вашем случае.
+
+---
+
+## 4. Вариант №3. FULL OUTER JOIN + JSONB — для универсального решения
+
+**Вот этот вариант я бы рассмотрел для вашей архитектуры в первую очередь**, если результат сверки необходимо передавать в Java, отображать в интерфейсе или сохранять в историю.
+
+PostgreSQL позволяет преобразовать всю запись таблицы в JSONB через `to_jsonb()` и исключить из сравнения технические поля.
+
+Например, для вашей таблицы `representative_permission`:
+
+```sql
+WITH credentials_data AS (
+    SELECT
+        id,
+        to_jsonb(p)
+            - 'date_created'
+            - 'date_modified' AS data
+    FROM credentials.representative_permission p
+),
+snapshot_data AS (
+    SELECT
+        id,
+        to_jsonb(p)
+            - 'date_created'
+            - 'date_modified' AS data
+    FROM cash_console.representative_permission p
+)
+
+SELECT
+    'representative_permission' AS table_name,
+
+    COALESCE(c.id, s.id) AS entity_id,
+
+    CASE
+        WHEN c.id IS NULL
+            THEN 'EXTRA_IN_CASH_CONSOLE'
+        WHEN s.id IS NULL
+            THEN 'MISSING_IN_CASH_CONSOLE'
+        ELSE 'MODIFIED'
+    END AS diff_type,
+
+    c.data AS credentials_data,
+    s.data AS snapshot_data
+
+FROM credentials_data c
+
+FULL OUTER JOIN snapshot_data s
+    ON c.id = s.id
+
+WHERE c.id IS NULL
+   OR s.id IS NULL
+   OR c.data IS DISTINCT FROM s.data;
+```
+
+### Что получим в результате
+
+Например:
+
+| table_name | entity_id | diff_type | credentials_data | snapshot_data |
+|---|---|---|---|---|
+| representative_permission | 101 | MODIFIED | `{"role_id":5}` | `{"role_id":7}` |
+| representative_permission | 102 | MISSING_IN_CASH_CONSOLE | `{"role_id":3}` | `NULL` |
+| representative_permission | 103 | EXTRA_IN_CASH_CONSOLE | `NULL` | `{"role_id":8}` |
+
+JSON для примера сократил. Фактически там будут все включённые в сравнение поля.
+
+### Преимущества
+
+- Не нужно перечислять все поля таблицы.
+- Можно использовать одинаковую структуру результата для всех шести таблиц.
+- При добавлении нового столбца он автоматически попадёт в сравнение.
+- Можно исключать технические поля.
+- Удобно обрабатывать результат в Java.
+
+### Недостаток
+
+Преобразование каждой строки в JSONB создаёт дополнительную нагрузку на CPU и память БД. На больших объёмах сравнение через `ROW(...)` может оказаться существенно быстрее.
+
+Поэтому для production я бы совместил второй и третий варианты.
+
+---
+
+## 5. Оптимальный вариант — сравнивать поля и возвращать JSON только для расхождений
+
+Например, для вашей основной таблицы полномочий `representative_permission`:
+
+```sql
+SELECT
+    'representative_permission' AS table_name,
+
+    COALESCE(c.id, s.id)::text AS entity_id,
+
+    CASE
+        WHEN c.id IS NULL
+            THEN 'EXTRA_IN_CASH_CONSOLE'
+        WHEN s.id IS NULL
+            THEN 'MISSING_IN_CASH_CONSOLE'
+        ELSE 'MODIFIED'
+    END AS diff_type,
+
+    to_jsonb(c)
+        - 'date_created'
+        - 'date_modified' AS credentials_data,
+
+    to_jsonb(s)
+        - 'date_created'
+        - 'date_modified' AS snapshot_data
+
+FROM credentials.representative_permission c
+
+FULL OUTER JOIN cash_console.representative_permission s
+    ON c.id = s.id
+
+WHERE c.id IS NULL
+   OR s.id IS NULL
+   OR ROW(
+        c.representative_id,
+        c.representative_account_id,
+        c.role_id,
+        c.role_type,
+        c.date_valid_from,
+        c.date_valid_to,
+        c.event_date
+   ) IS DISTINCT FROM ROW(
+        s.representative_id,
+        s.representative_account_id,
+        s.role_id,
+        s.role_type,
+        s.date_valid_from,
+        s.date_valid_to,
+        s.event_date
+   );
+```
+
+Здесь сравнение происходит по исходным типам PostgreSQL, а JSON формируется в результирующей выборке для найденных расхождений.
+
+Обратите внимание, что `entity_id` привожу к `text`, поскольку у вас в одних таблицах первичный ключ `uuid`, а в других — `bigint`. Это позволит унифицировать результат.
+
+## 6. Можно сразу возвращать только отличающиеся поля
+
+Я бы пошёл ещё дальше и сделал результат максимально информативным.
+
+Допустим, в полномочии отличаются только `role_id` и `date_valid_to`.
+
+Хотелось бы получить в Java такой объект:
+
+```json
+{
+  "tableName": "representative_permission",
+  "entityId": "12345",
+  "diffType": "MODIFIED",
+  "differences": {
+    "role_id": {
+      "credentials": 10,
+      "cash_console": 15
+    },
+    "date_valid_to": {
+      "credentials": "2027-01-01",
+      "cash_console": null
+    }
+  }
 }
-Используйте код с осторожностью.
+```
 
-4. Зарегистрируйте метрику с двумя тегами в BankCashBizMonitoring
+Это тоже можно реализовать непосредственно средствами PostgreSQL.
 
+```sql
+WITH diff AS (
+    SELECT
+        COALESCE(c.id, s.id)::text AS entity_id,
 
-В полях класса:
+        CASE
+            WHEN c.id IS NULL
+                THEN 'EXTRA_IN_CASH_CONSOLE'
+            WHEN s.id IS NULL
+                THEN 'MISSING_IN_CASH_CONSOLE'
+            ELSE 'MODIFIED'
+        END AS diff_type,
 
-java
-private final Map<DocTypeStatusKey, KasencAtomicLongGauge> dailyCashoutsCountByTypeAndStatus;
-Используйте код с осторожностью.
+        to_jsonb(c)
+            - 'date_created'
+            - 'date_modified' AS original,
 
-В конструкторе BankCashBizMonitoring:
+        to_jsonb(s)
+            - 'date_created'
+            - 'date_modified' AS snapshot
 
-Переберите вложенным циклом все типы документов и все статусы, передав список из двух тегов в registerAtomicLongGauge:
-java
-dailyCashoutsCountByTypeAndStatus = new HashMap<>();
-for (DocumentType docType : DocumentType.values()) {
-    for (CashoutStatusCode status : CashoutStatusCode.values()) {
-        KasencAtomicLongGauge counter = monitoringService.registerAtomicLongGauge(
-                "cashout_daily_count", // уточните точное имя метрики в анкете по ссылке в задаче
-                List.of(
-                        new KasencMonitoringTag("document_type", docType.name()),
-                        new KasencMonitoringTag("status", status.name())
-                )
+    FROM credentials.representative_permission c
+
+    FULL OUTER JOIN cash_console.representative_permission s
+        ON c.id = s.id
+
+    WHERE c.id IS NULL
+       OR s.id IS NULL
+       OR ROW(
+            c.representative_id,
+            c.representative_account_id,
+            c.role_id,
+            c.role_type,
+            c.date_valid_from,
+            c.date_valid_to,
+            c.event_date
+       ) IS DISTINCT FROM ROW(
+            s.representative_id,
+            s.representative_account_id,
+            s.role_id,
+            s.role_type,
+            s.date_valid_from,
+            s.date_valid_to,
+            s.event_date
+       )
+)
+
+SELECT
+    'representative_permission' AS table_name,
+    d.entity_id,
+    d.diff_type,
+
+    (
+        SELECT jsonb_object_agg(
+            field_name,
+            jsonb_build_object(
+                'credentials', d.original -> field_name,
+                'cash_console', d.snapshot -> field_name
+            )
+        )
+        FROM jsonb_object_keys(
+            COALESCE(d.original, '{}'::jsonb)
+            ||
+            COALESCE(d.snapshot, '{}'::jsonb)
+        ) AS fields(field_name)
+
+        WHERE d.original -> field_name
+              IS DISTINCT FROM
+              d.snapshot -> field_name
+    ) AS differences
+
+FROM diff d;
+```
+
+Для изменённых записей вернутся только отличающиеся поля. Для отсутствующих или лишних — все поля соответствующей записи.
+
+В таком случае Java вообще не потребуется реализовывать логику сравнения объектов.
+
+---
+
+## 7. Как бы я организовал архитектуру целиком
+
+С учётом того, что снапшот приходит по Kafka, я бы сделал следующий процесс.
+
+```mermaid
+flowchart TD
+    A["Запрос на получение снапшота"] --> B["Создание snapshot_id"]
+    B --> C["Получение сообщений Kafka"]
+    C --> D["Загрузка данных в cash_console"]
+    D --> E{"Снапшот полностью загружен?"}
+    E -->|Нет| C
+    E -->|Да| F["Запуск SQL-сверки"]
+    G[("credentials")] --> F
+    H[("cash_console")] --> F
+    F --> I{"Есть расхождения?"}
+    I -->|Нет| J["Статус SUCCESS"]
+    I -->|Да| K["Сохранение расхождений"]
+    K --> L["Статус COMPLETED_WITH_DIFF"]
+    L --> M["Получение отчёта через Java API"]
+```
+
+### На стороне БД
+
+Я бы создал отдельные представления:
+
+```sql
+cash_console.v_representative_diff
+
+cash_console.v_representative_account_diff
+
+cash_console.v_representative_permission_diff
+
+cash_console.v_representative_role_diff
+
+cash_console.v_representative_super_role_diff
+
+cash_console.v_representative_permission_role2superrole_diff
+```
+
+Каждое представление возвращает одинаковую структуру:
+
+```sql
+table_name   text
+entity_id    text
+diff_type    text
+differences  jsonb
+```
+
+И одно общее представление:
+
+```sql
+CREATE OR REPLACE VIEW cash_console.v_permissions_diff AS
+
+SELECT *
+FROM cash_console.v_representative_diff
+
+UNION ALL
+
+SELECT *
+FROM cash_console.v_representative_account_diff
+
+UNION ALL
+
+SELECT *
+FROM cash_console.v_representative_permission_diff
+
+UNION ALL
+
+SELECT *
+FROM cash_console.v_representative_role_diff
+
+UNION ALL
+
+SELECT *
+FROM cash_console.v_representative_super_role_diff
+
+UNION ALL
+
+SELECT *
+FROM cash_console.v_representative_permission_role2superrole_diff;
+```
+
+После этого на стороне Java можно выполнять один запрос:
+
+```sql
+SELECT *
+FROM cash_console.v_permissions_diff;
+```
+
+Или получать только статистику:
+
+```sql
+SELECT
+    table_name,
+    diff_type,
+    COUNT(*) AS diff_count
+FROM cash_console.v_permissions_diff
+GROUP BY table_name, diff_type
+ORDER BY table_name, diff_type;
+```
+
+Например:
+
+| Таблица | Тип расхождения | Количество |
+|---|---|---:|
+| representative | MODIFIED | 12 |
+| representative | MISSING_IN_CASH_CONSOLE | 3 |
+| representative_account | MODIFIED | 5 |
+| representative_permission | EXTRA_IN_CASH_CONSOLE | 17 |
+| representative_permission | MODIFIED | 145 |
+
+Обычный `VIEW` выполняет сверку при каждом обращении. Поэтому, если предполагается просмотр результатов через интерфейс, лучше сохранять результаты сверки отдельно.
+
+## 8. Хранение истории сверок
+
+Я бы завёл две дополнительные таблицы.
+
+### Таблица запусков сверки
+
+```sql
+CREATE TABLE cash_console.reconciliation (
+    id              uuid PRIMARY KEY,
+    snapshot_id     uuid NOT NULL,
+    status          varchar(50) NOT NULL,
+    started_at      timestamptz NOT NULL DEFAULT now(),
+    finished_at     timestamptz,
+    diff_count      bigint,
+    error_message   text
+);
+```
+
+### Таблица найденных расхождений
+
+```sql
+CREATE TABLE cash_console.reconciliation_diff (
+    id                  bigint GENERATED ALWAYS AS IDENTITY
+                        PRIMARY KEY,
+
+    reconciliation_id   uuid NOT NULL
+        REFERENCES cash_console.reconciliation(id),
+
+    table_name          varchar(100) NOT NULL,
+    entity_id           text NOT NULL,
+    diff_type           varchar(50) NOT NULL,
+    differences         jsonb,
+
+    created_at          timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX idx_reconciliation_diff_search
+    ON cash_console.reconciliation_diff (
+        reconciliation_id,
+        table_name,
+        diff_type
+    );
+```
+
+И тогда можно вообще не гонять результаты сверки через Java для сохранения.
+
+```sql
+INSERT INTO cash_console.reconciliation_diff (
+    reconciliation_id,
+    table_name,
+    entity_id,
+    diff_type,
+    differences
+)
+SELECT
+    :reconciliationId,
+    table_name,
+    entity_id,
+    diff_type,
+    differences
+FROM cash_console.v_permissions_diff;
+```
+
+Всё происходит внутри PostgreSQL.
+
+Java только инициирует процесс и получает количество найденных расхождений.
+
+При этом можно:
+
+- Хранить историю сверок.
+- Получать результаты с пагинацией.
+- Фильтровать по таблицам и типам расхождений.
+- Формировать отчёты.
+- Анализировать динамику расхождений между снапшотами.
+
+---
+
+## 9. Как будет выглядеть Java-код
+
+Если у вас Spring Boot, то я бы использовал `NamedParameterJdbcTemplate` и native SQL.
+
+Для такой задачи загружать JPA-сущности нет необходимости.
+
+```java
+public enum DiffType {
+    MISSING_IN_CASH_CONSOLE,
+    EXTRA_IN_CASH_CONSOLE,
+    MODIFIED
+}
+```
+
+```java
+public record ReconciliationDiffDto(
+    String tableName,
+    String entityId,
+    DiffType diffType,
+    JsonNode differences
+) {
+}
+```
+
+Репозиторий:
+
+```java
+@Repository
+@RequiredArgsConstructor
+public class ReconciliationRepository {
+
+    private final NamedParameterJdbcTemplate jdbcTemplate;
+
+    public int saveDifferences(UUID reconciliationId) {
+
+        String sql = """
+            INSERT INTO cash_console.reconciliation_diff (
+                reconciliation_id,
+                table_name,
+                entity_id,
+                diff_type,
+                differences
+            )
+            SELECT
+                :reconciliationId,
+                table_name,
+                entity_id,
+                diff_type,
+                differences
+            FROM cash_console.v_permissions_diff
+            """;
+
+        return jdbcTemplate.update(
+            sql,
+            Map.of("reconciliationId", reconciliationId)
         );
-        dailyCashoutsCountByTypeAndStatus.put(new DocTypeStatusKey(docType.name(), status.name()), counter);
     }
 }
-Используйте код с осторожностью.
+```
 
-В методе schedulingTask():
+Сервис:
 
-Перед тем как проставлять новые значения из БД, обязательно сбросьте все счетчики этой метрики в 0, чтобы при наступлении новых суток старые значения обнулились:
-java
-// 1. Сбрасываем старые значения в 0 (решает проблему сброса каждые сутки)
-dailyCashoutsCountByTypeAndStatus.values().forEach(gauge -> gauge.set(0L));
+```java
+@Service
+@RequiredArgsConstructor
+public class ReconciliationService {
 
-// 2. Получаем свежую статистику за текущие сутки и обновляем нужные теги
-Map<DocTypeStatusKey, Long> dailyCashoutStats = bankCashBizStatsCollector.getDailyCashoutByTypeAndStatus();
-dailyCashoutStats.forEach((key, count) -> {
-    KasencAtomicLongGauge gauge = dailyCashoutsCountByTypeAndStatus.get(key);
-    if (gauge != null) {
-        gauge.set(count);
+    private final ReconciliationRepository repository;
+
+    @Transactional(isolation = Isolation.REPEATABLE_READ)
+    public int reconcile(UUID reconciliationId) {
+        return repository.saveDifferences(reconciliationId);
     }
-});
-Используйте код с осторожностью.
+}
+```
 
-На что обратить внимание перед сдачей задачи:
+Здесь предполагается, что запись запуска уже создана и нужный снапшот полностью загружен и изолирован от следующей загрузки.
 
-1. Анкета в задаче: В описании задачи на скриншоте есть ссылка на Confluence (Анкета: https://inno.local). Обязательно сверьте оттуда точные названия имени метрики и имен тегов (например, type или document_type).
-2. Тип документа в сущности: Если documentType в сущности Cashout — это не Enum, а связанная сущность (как CashoutStatus -> CashoutStatusCode) или строка, поправьте получение имени в запросе и методе getDailyCashoutByTypeAndStatus().
-Если пришлёте скриншот сущности Cashout.java (или Cashin.java), я проверю названия полей и типов данных, чтобы код скомпилировался без ошибок с первого раза.
+---
+
+## 10. Важные нюансы именно в вашей задаче
+
+Есть несколько моментов, которые я бы обязательно проработал до реализации. От них зависит корректность всей сверки.
+
+### 10.1. Совпадают ли первичные ключи в обеих схемах?
+
+Это самый важный вопрос.
+
+Например, в `representative_permission` у вас:
+
+```sql
+id bigint
+```
+
+Если `id` приходит по Kafka из исходной системы и сохраняется без изменений, то отлично, сравниваем по нему.
+
+Если при загрузке снапшота генерируется новый `id`, то сравнение по нему даст некорректный результат.
+
+Тогда нужно подбирать бизнес-ключи.
+
+| Таблица | Возможный бизнес-ключ, если ID различаются |
+|---|---|
+| `representative` | `person_id + organization_id + relation_type` |
+| `representative_account` | `account_number` или `guid` |
+| `representative_permission` | Представитель + счёт + роль + тип роли, возможно период действия |
+| `representative_role` | `code` |
+| `representative_super_role` | `code` |
+| `representative_permission_role2superrole` | `super_role_id + role_id`, если ID ролей общие |
+
+Это предполагаемые ключи. Их уникальность необходимо подтвердить бизнес-логикой. Если идентификаторы связанных сущностей тоже различаются, сначала нужно сопоставить сами сущности.
+
+### 10.2. Какие поля действительно нужно сравнивать?
+
+Я бы отдельно согласовал правила сравнения.
+
+| Поле | Рекомендация |
+|---|---|
+| `date_created` | Исключить, если формируется при загрузке |
+| `date_modified` | Исключить, если формируется при загрузке |
+| `event_date` | Зависит от бизнес-логики события |
+| `date_valid_from` | Сравнивать |
+| `date_valid_to` | Сравнивать |
+| `member_sign_lock` | Сравнивать |
+| `lock_sign` | Сравнивать |
+| `role_id` | Сравнивать при общих идентификаторах |
+| `role_type` | Сравнивать |
+| `guid` | Сравнивать, если приходит из источника |
+
+Также нужно учитывать точность `timestamp`, поскольку в процессе передачи через Kafka могут теряться микросекунды.
+
+### 10.3. Согласованность снапшота — критически важный момент
+
+Представим ситуацию:
+
+| Время | Событие |
+|---|---|
+| 12:00 | Начали формировать снапшот |
+| 12:01 | В `credentials` изменились полномочия пользователя |
+| 12:03 | Снапшот полностью пришёл по Kafka |
+| 12:04 | Запустили сверку |
+
+В результате вы получите расхождение, хотя данные могли быть абсолютно корректными на момент формирования снапшота.
+
+Поэтому желательно иметь:
+
+- `snapshot_id` — идентификатор выгрузки.
+- `snapshot_created_at` — момент, на который сформированы данные.
+- Признак завершения загрузки всех частей снапшота.
+- Контроль ожидаемого количества записей по таблицам.
+- Возможность получить состояние `credentials` на тот же момент времени, если нужна исторически точная сверка.
+
+Сам по себе `REPEATABLE READ` обеспечит согласованность чтения во время сверки, но не восстановит состояние `credentials` на момент формирования снапшота.
+
+Если историю изменений получить невозможно, нужно учитывать, что результат показывает расхождения с текущим состоянием источника.
+
+### 10.4. Изоляция разных снапшотов
+
+На скриншотах я не вижу поля `snapshot_id` в таблицах `cash_console`.
+
+Если перед каждой загрузкой таблицы полностью очищаются, а параллельные загрузки исключены, можно оставить текущую структуру и гарантировать, что следующая загрузка начнётся только после окончания сверки.
+
+Если же возможны параллельные запросы снапшотов, я бы добавил `snapshot_id` в таблицы загрузки и пересмотрел первичные и внешние ключи с учётом этого поля.
+
+Например:
+
+```sql
+PRIMARY KEY (snapshot_id, id)
+```
+
+Тогда сравнивать можно будет конкретную выгрузку.
+
+Если снапшот формируется только для определённой организации или пользователя, нужно также ограничить выборку из `credentials` тем же набором пользователей и организаций. Иначе все остальные записи будут ошибочно считаться отсутствующими.
+
+### 10.5. Производительность
+
+У вас уже есть первичные ключи и индексы. Для начала я бы не создавал дополнительные индексы под сверку.
+
+При полном сравнении больших таблиц PostgreSQL может выбрать `Hash Full Join` или `Merge Full Join`. Последовательное чтение таблиц при такой задаче вполне нормально.
+
+После реализации стоит проверить план на реальных объёмах:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT *
+FROM cash_console.v_permissions_diff;
+```
+
+Если объёмы составляют десятки миллионов записей, тогда уже можно рассматривать пакетную сверку по диапазонам ключей, партиционирование и другие оптимизации.
+
+Сравнение через MD5-хеши я бы на первом этапе не вводил. Вычисление хешей на лету также требует ресурсов, а прямое сравнение типизированных полей не имеет риска коллизий.
+
+---
+
+## 11. Что я бы в итоге выбрал для вашего проекта
+
+| Компонент | Реализация |
+|---|---|
+| Получение снапшота | Kafka Consumer |
+| Загрузка снапшота | Существующие таблицы `cash_console` |
+| Сравнение | PostgreSQL |
+| Алгоритм | `FULL OUTER JOIN` + `ROW IS DISTINCT FROM` |
+| Формат расхождений | JSONB с отличающимися полями |
+| Организация SQL | 6 отдельных VIEW + 1 объединяющий VIEW |
+| Хранение результатов | `reconciliation` и `reconciliation_diff` |
+| Запуск сверки | Java + JdbcTemplate |
+| Получение результатов | REST API с пагинацией |
+| Управление миграциями | Liquibase, судя по структуре вашего проекта |
+
+**Я бы оставил Java управление процессом сверки, а всю вычислительную часть перенёс в PostgreSQL.**
+
+Причём для окончательного выбора реализации мне бы хотелось уточнить пять моментов:
+
+1. **ID записей в `credentials` и `cash_console` гарантированно совпадают?** В том числе `bigint` в `representative_permission`?
+2. **Какие примерно объёмы данных?** Десятки тысяч, миллионы или десятки миллионов записей?
+3. **Снапшот приходит целиком по всем пользователям или по конкретному пользователю/организации?**
+4. **Перед получением нового снапшота таблицы `cash_console` очищаются полностью или данные обновляются через upsert?**
+5. **Нужно сравнивать физическое содержимое всех шести таблиц или именно итоговые полномочия пользователей с учётом суперролей, блокировок и сроков действия?**
+
+Последний вопрос особенно интересен. Поскольку у вас есть `representative_permission_role2superrole`, возможна ситуация, когда записи в таблицах отличаются, но фактические полномочия пользователя одинаковые. И наоборот, изменение состава одной суперроли может затронуть тысячи пользователей. Для такой задачи я бы предусмотрел ещё один уровень сверки — сравнение фактических полномочий пользователей после раскрытия суперролей.
