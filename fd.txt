@@ -1,233 +1,543 @@
-В вашем случае я бы **однозначно делал сравнение на уровне PostgreSQL, а в Java возвращал только выявленные расхождения**. Особенно с учётом того, что обе схемы находятся в одной БД и имеют идентичную структуру таблиц.
+Тогда я бы немного изменил подход. У вас единицей сверки является **полномочие (`representative_permission`) со всеми связанными сущностями**.
 
-Причём я бы предусмотрел возможность видеть не только факт расхождения, но и конкретные поля, в которых отличаются значения.
+Соответственно, я бы строил сверку вокруг `representative_permission.id` и формировал единый результат расхождений по каждому полномочию.
 
-## 1. Какие есть варианты реализации
+Это позволит сразу ответить на вопрос, **у какого конкретно полномочия какие данные расходятся**.
 
-| Критерий | Сравнение в Java | Сравнение в БД |
-|---|---|---|
-| Передача данных по сети | Все записи обеих схем | Только расхождения |
-| Потребление памяти JVM | Высокое при больших объёмах | Минимальное при потоковом чтении |
-| Нагрузка на GC | Высокая при загрузке всех объектов | Низкая |
-| Скорость на больших объёмах | Обычно ниже | Обычно выше |
-| Согласованность данных | Нужно контролировать транзакции | Можно обеспечить одной транзакцией |
-| Сложность реализации | Маппинг, коллекции, компараторы | SQL-запросы |
-| Масштабируемость | Зависит от реализации и памяти | Оптимизатор PostgreSQL |
+## 1. Структура связей
 
-Если у вас, например, миллион записей в каждой схеме, а расхождений всего 100, то нет смысла передавать два миллиона записей в Java ради поиска этих 100.
+Судя по вашим скриншотам, модель выглядит следующим образом.
 
-## 2. Как можно сравнивать на уровне PostgreSQL
+```mermaid
+flowchart TD
+    P["representative_permission<br/>Полномочие"]
+    R["representative<br/>Представитель"]
+    A["representative_account<br/>Счёт"]
+    RL["representative_role<br/>Роль"]
+    SR["representative_super_role<br/>Суперроль"]
+    M["representative_permission_role2superrole<br/>Состав суперроли"]
 
-По вашим скриншотам вижу шесть таблиц:
-
-- `representative`
-- `representative_account`
-- `representative_permission`
-- `representative_role`
-- `representative_super_role`
-- `representative_permission_role2superrole`
-
-Есть несколько вариантов сравнения.
-
-### Вариант №1. EXCEPT — самый простой
-
-PostgreSQL позволяет получить разницу между двумя наборами данных.
-
-Например, для таблицы `representative`:
-
-```sql
-SELECT
-    id,
-    person_id,
-    organization_id,
-    relation_type,
-    member_sign_lock,
-    guid
-FROM credentials.representative
-
-EXCEPT
-
-SELECT
-    id,
-    person_id,
-    organization_id,
-    relation_type,
-    member_sign_lock,
-    guid
-FROM cash_console.representative;
+    P -->|representative_id| R
+    P -->|representative_account_id| A
+    P -->|role_id, role_type| RL
+    P -->|role_id, role_type| SR
+    SR -->|super_role_id| M
+    M -->|role_id| RL
 ```
 
-Запрос вернёт записи из `credentials`, для которых нет полностью идентичных записей в `cash_console`.
+Здесь я предполагаю, что `role_type` определяет, ссылается ли `role_id` на обычную роль или суперроль.
 
-Для обратной проверки нужно поменять схемы местами.
+И тогда сравнивать необходимо следующие данные.
 
-Можно объединить обе проверки:
-
-```sql
-SELECT 'ONLY_IN_CREDENTIALS' AS diff_type, t.*
-FROM (
-    SELECT id, person_id, organization_id,
-           relation_type, member_sign_lock, guid
-    FROM credentials.representative
-
-    EXCEPT
-
-    SELECT id, person_id, organization_id,
-           relation_type, member_sign_lock, guid
-    FROM cash_console.representative
-) t
-
-UNION ALL
-
-SELECT 'ONLY_IN_CASH_CONSOLE' AS diff_type, t.*
-FROM (
-    SELECT id, person_id, organization_id,
-           relation_type, member_sign_lock, guid
-    FROM cash_console.representative
-
-    EXCEPT
-
-    SELECT id, person_id, organization_id,
-           relation_type, member_sign_lock, guid
-    FROM credentials.representative
-) t;
-```
-
-**Плюсы:**
-
-- Простая реализация.
-- Корректная обработка `NULL`.
-- Не нужно писать условия сравнения каждого поля.
-
-**Минусы:**
-
-- Если у одной записи изменилось одно поле, она попадёт в результат дважды.
-- Нельзя сразу отличить изменение записи от удаления и добавления.
-- Не видно, какое именно поле отличается.
-
-Для первичной проверки подходит отлично. Для полноценной сверки полномочий я бы выбрал следующий вариант.
-
----
-
-## 3. Вариант №2. FULL OUTER JOIN + IS DISTINCT FROM — рекомендую
-
-Этот вариант позволит классифицировать расхождения по трём типам.
-
-| Тип расхождения | Значение |
+| Сущность | Сравниваемые поля |
 |---|---|
-| `MISSING_IN_CASH_CONSOLE` | Запись есть в основном источнике, но отсутствует в снапшоте |
-| `EXTRA_IN_CASH_CONSOLE` | В снапшоте есть лишняя запись |
-| `MODIFIED` | Запись есть в обеих схемах, но отличаются значения |
+| `representative_permission` | representative_id, representative_account_id, role_id, role_type, date_valid_from, date_valid_to, event_date |
+| `representative` | person_id, organization_id, relation_type, member_sign_lock, guid |
+| `representative_account` | account_number, lock_sign, guid |
+| `representative_role` | code, description |
+| `representative_super_role` | code, description |
+| `representative_permission_role2superrole` | Состав ролей, входящих в суперроль |
 
-### Пример для representative
+Технические даты `date_created`, `date_modified` пока исключаю.
+
+## 2. Какой результат я бы хотел получить
+
+Допустим, у полномочия с ID `12345` отличается признак блокировки счёта, срок действия и состав суперроли.
+
+Тогда из БД хотелось бы получить одну запись следующего вида:
+
+```json
+{
+  "permissionId": 12345,
+  "diffType": "MODIFIED",
+  "differences": {
+    "permission": {
+      "date_valid_to": {
+        "credentials": "2027-01-01",
+        "cash_console": "2027-02-01"
+      }
+    },
+    "account": {
+      "lock_sign": {
+        "credentials": false,
+        "cash_console": true
+      }
+    },
+    "superRole": {
+      "roles": {
+        "credentials": [1, 2, 3],
+        "cash_console": [1, 2, 4]
+      }
+    }
+  }
+}
+```
+
+Таким образом, одно полномочие — одна запись о расхождениях независимо от количества отличающихся таблиц и полей.
+
+## 3. Как это реализовать в PostgreSQL
+
+Я вижу два хороших варианта.
+
+| Вариант | Реализация |
+|---|---|
+| №1 | Собрать полномочие со всеми связанными объектами в JSONB в каждой схеме и сравнить |
+| №2 | Собрать полномочие через JOIN, сравнить типизированные поля через ROW и сформировать JSONB только для расхождений |
+
+Первый проще в разработке и поддержке. Второй потенциально производительнее на больших объёмах.
+
+Начну с первого, чтобы была понятна сама идея.
+
+## 4. Собираем полную сущность полномочия
+
+Я бы создал два представления с одинаковой структурой:
+
+```sql
+cash_console.v_credentials_permission_full
+cash_console.v_snapshot_permission_full
+```
+
+Оба можно разместить в вашей схеме `cash_console`, чтобы не вносить изменения в схему `credentials`.
+
+### Представление для credentials
+
+```sql
+CREATE OR REPLACE VIEW
+    cash_console.v_credentials_permission_full AS
+
+WITH super_role_roles AS (
+    SELECT
+        m.super_role_id,
+
+        jsonb_agg(
+            jsonb_build_object(
+                'role_id', m.role_id,
+                'code', r.code,
+                'description', r.description
+            )
+            ORDER BY m.role_id
+        ) AS roles
+
+    FROM credentials.representative_permission_role2superrole m
+
+    LEFT JOIN credentials.representative_role r
+        ON r.role_id = m.role_id
+
+    GROUP BY m.super_role_id
+)
+
+SELECT
+    p.id AS permission_id,
+
+    jsonb_build_object(
+        'representative_id', p.representative_id,
+        'representative_account_id', p.representative_account_id,
+        'role_id', p.role_id,
+        'role_type', p.role_type,
+        'date_valid_from', p.date_valid_from,
+        'date_valid_to', p.date_valid_to,
+        'event_date', p.event_date
+    ) AS permission,
+
+    to_jsonb(rep)
+        - 'date_created'
+        - 'date_modified' AS representative,
+
+    to_jsonb(acc)
+        - 'date_created'
+        - 'date_modified' AS account,
+
+    to_jsonb(r) AS role,
+
+    to_jsonb(sr) AS super_role,
+
+    COALESCE(srr.roles, '[]'::jsonb) AS super_role_roles
+
+FROM credentials.representative_permission p
+
+LEFT JOIN credentials.representative rep
+    ON rep.id = p.representative_id
+
+LEFT JOIN credentials.representative_account acc
+    ON acc.id = p.representative_account_id
+
+LEFT JOIN credentials.representative_role r
+    ON r.role_id = p.role_id
+    AND p.role_type = 'ROLE'
+
+LEFT JOIN credentials.representative_super_role sr
+    ON sr.super_role_id = p.role_id
+    AND p.role_type = 'SUPER_ROLE'
+
+LEFT JOIN super_role_roles srr
+    ON srr.super_role_id = p.role_id
+    AND p.role_type = 'SUPER_ROLE';
+```
+
+Для `v_snapshot_permission_full` запрос будет идентичный, только источником данных будет схема `cash_console`.
+
+Значения `'ROLE'` и `'SUPER_ROLE'` я взял для примера, их нужно заменить на ваши реальные значения `role_type`.
+
+### Почему именно LEFT JOIN?
+
+Потому что если в снапшоте по какой-то причине отсутствует связанный счёт или представитель, мы всё равно должны увидеть полномочие и зафиксировать расхождение.
+
+При `INNER JOIN` такое полномочие может полностью исчезнуть из выборки.
+
+### Зачем отдельный CTE для суперролей?
+
+Потому что одна суперроль может содержать несколько ролей.
+
+Если просто присоединить таблицу `representative_permission_role2superrole`, то одно полномочие размножится на количество входящих в него ролей.
+
+Поэтому предварительно агрегируем их через `jsonb_agg()`.
+
+Причём обязательно задаём `ORDER BY` внутри агрегатной функции, чтобы разный порядок получения одинаковых ролей не приводил к ложным расхождениям.
+
+## 5. Сравниваем две полные сущности
+
+Теперь у нас есть два представления, в каждом из которых одна строка соответствует одному полномочию.
+
+Можно выполнить следующий запрос:
 
 ```sql
 SELECT
-    COALESCE(c.id, s.id) AS entity_id,
+    COALESCE(c.permission_id, s.permission_id)
+        AS permission_id,
 
     CASE
-        WHEN c.id IS NULL
+        WHEN c.permission_id IS NULL
             THEN 'EXTRA_IN_CASH_CONSOLE'
-        WHEN s.id IS NULL
+
+        WHEN s.permission_id IS NULL
             THEN 'MISSING_IN_CASH_CONSOLE'
+
         ELSE 'MODIFIED'
     END AS diff_type,
 
-    c.person_id        AS credentials_person_id,
-    s.person_id        AS snapshot_person_id,
+    c.permission IS DISTINCT FROM s.permission
+        AS permission_diff,
 
-    c.organization_id  AS credentials_organization_id,
-    s.organization_id  AS snapshot_organization_id,
+    c.representative IS DISTINCT FROM s.representative
+        AS representative_diff,
 
-    c.relation_type    AS credentials_relation_type,
-    s.relation_type    AS snapshot_relation_type,
+    c.account IS DISTINCT FROM s.account
+        AS account_diff,
 
-    c.member_sign_lock AS credentials_member_sign_lock,
-    s.member_sign_lock AS snapshot_member_sign_lock,
+    c.role IS DISTINCT FROM s.role
+        AS role_diff,
 
-    c.guid             AS credentials_guid,
-    s.guid             AS snapshot_guid
+    c.super_role IS DISTINCT FROM s.super_role
+        AS super_role_diff,
 
-FROM credentials.representative c
+    c.super_role_roles IS DISTINCT FROM s.super_role_roles
+        AS super_role_roles_diff
 
-FULL OUTER JOIN cash_console.representative s
-    ON c.id = s.id
+FROM cash_console.v_credentials_permission_full c
 
-WHERE c.id IS NULL
-   OR s.id IS NULL
+FULL OUTER JOIN cash_console.v_snapshot_permission_full s
+    ON c.permission_id = s.permission_id
+
+WHERE c.permission_id IS NULL
+   OR s.permission_id IS NULL
    OR ROW(
-        c.person_id,
-        c.organization_id,
-        c.relation_type,
-        c.member_sign_lock,
-        c.guid
+        c.permission,
+        c.representative,
+        c.account,
+        c.role,
+        c.super_role,
+        c.super_role_roles
    ) IS DISTINCT FROM ROW(
-        s.person_id,
-        s.organization_id,
-        s.relation_type,
-        s.member_sign_lock,
-        s.guid
+        s.permission,
+        s.representative,
+        s.account,
+        s.role,
+        s.super_role,
+        s.super_role_roles
    );
 ```
 
-### Почему именно IS DISTINCT FROM?
+Результат будет примерно таким:
 
-Потому что у вас много nullable-полей.
+| permission_id | diff_type | permission_diff | representative_diff | account_diff | role_diff | super_role_diff | super_role_roles_diff |
+|---:|---|---|---|---|---|---|---|
+| 101 | MODIFIED | true | false | false | false | false | false |
+| 102 | MODIFIED | false | false | true | false | false | false |
+| 103 | MODIFIED | true | true | true | false | false | true |
+| 104 | MISSING_IN_CASH_CONSOLE | true | true | true | true | false | true |
 
-Обычный оператор `<>` может пропустить расхождения при наличии `NULL`.
+Это уже готовый вариант, если нужно просто определить, какие полномочия расходятся и в какой части.
 
-| Значение 1 | Значение 2 | `<>` | `IS DISTINCT FROM` |
-|---|---|---|---|
-| `true` | `false` | TRUE | TRUE |
-| `true` | `true` | FALSE | FALSE |
-| `NULL` | `true` | NULL | TRUE |
-| `NULL` | `NULL` | NULL | FALSE |
+Но можно сделать ещё удобнее.
 
-При этом PostgreSQL позволяет сравнить сразу целую строку через `ROW(...)`, что очень удобно в вашем случае.
+## 6. Универсальная SQL-функция для поиска отличающихся полей
+
+Чтобы не писать для каждого поля отдельный `CASE WHEN`, можно создать одну универсальную функцию сравнения JSONB-объектов.
+
+```sql
+CREATE OR REPLACE FUNCTION cash_console.jsonb_diff(
+    original_data jsonb,
+    snapshot_data jsonb
+)
+RETURNS jsonb
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT jsonb_object_agg(
+        field_name,
+        jsonb_build_object(
+            'credentials',
+            original_data -> field_name,
+
+            'cash_console',
+            snapshot_data -> field_name
+        )
+    )
+    FROM jsonb_object_keys(
+        COALESCE(original_data, '{}'::jsonb)
+        ||
+        COALESCE(snapshot_data, '{}'::jsonb)
+    ) AS fields(field_name)
+
+    WHERE original_data -> field_name
+        IS DISTINCT FROM
+        snapshot_data -> field_name;
+$$;
+```
+
+Например:
+
+```sql
+SELECT cash_console.jsonb_diff(
+    '{"person_id":"123","member_sign_lock":false}'::jsonb,
+    '{"person_id":"123","member_sign_lock":true}'::jsonb
+);
+```
+
+Результат:
+
+```json
+{
+  "member_sign_lock": {
+    "credentials": false,
+    "cash_console": true
+  }
+}
+```
+
+Если различий нет, функция вернёт SQL `NULL`.
+
+Её можно переиспользовать для всех ваших сущностей.
+
+## 7. Итоговый запрос с детализацией расхождений
+
+```sql
+SELECT
+    COALESCE(c.permission_id, s.permission_id)
+        AS permission_id,
+
+    CASE
+        WHEN c.permission_id IS NULL
+            THEN 'EXTRA_IN_CASH_CONSOLE'
+
+        WHEN s.permission_id IS NULL
+            THEN 'MISSING_IN_CASH_CONSOLE'
+
+        ELSE 'MODIFIED'
+    END AS diff_type,
+
+    cash_console.jsonb_diff(
+        c.permission,
+        s.permission
+    ) AS permission_diff,
+
+    cash_console.jsonb_diff(
+        c.representative,
+        s.representative
+    ) AS representative_diff,
+
+    cash_console.jsonb_diff(
+        c.account,
+        s.account
+    ) AS account_diff,
+
+    cash_console.jsonb_diff(
+        c.role,
+        s.role
+    ) AS role_diff,
+
+    cash_console.jsonb_diff(
+        c.super_role,
+        s.super_role
+    ) AS super_role_diff,
+
+    CASE
+        WHEN c.super_role_roles
+            IS DISTINCT FROM s.super_role_roles
+        THEN jsonb_build_object(
+            'credentials', c.super_role_roles,
+            'cash_console', s.super_role_roles
+        )
+    END AS super_role_roles_diff
+
+FROM cash_console.v_credentials_permission_full c
+
+FULL OUTER JOIN cash_console.v_snapshot_permission_full s
+    ON c.permission_id = s.permission_id
+
+WHERE c.permission_id IS NULL
+   OR s.permission_id IS NULL
+   OR ROW(
+        c.permission,
+        c.representative,
+        c.account,
+        c.role,
+        c.super_role,
+        c.super_role_roles
+   ) IS DISTINCT FROM ROW(
+        s.permission,
+        s.representative,
+        s.account,
+        s.role,
+        s.super_role,
+        s.super_role_roles
+   );
+```
+
+Получаем только отличающиеся полномочия и только отличающиеся поля внутри связанных объектов.
+
+## 8. Что будет на стороне Java
+
+Если результат нужно обрабатывать в приложении, достаточно одного DTO.
+
+```java
+public record PermissionDiffDto(
+    Long permissionId,
+    DiffType diffType,
+    JsonNode permissionDiff,
+    JsonNode representativeDiff,
+    JsonNode accountDiff,
+    JsonNode roleDiff,
+    JsonNode superRoleDiff,
+    JsonNode superRoleRolesDiff
+) {
+}
+```
+
+Либо можно сделать более типизированную модель:
+
+```java
+public record FieldDiff(
+    JsonNode credentials,
+    JsonNode cashConsole
+) {
+}
+```
+
+```java
+public record PermissionDiffDto(
+    Long permissionId,
+    DiffType diffType,
+    Map<String, FieldDiff> permissionDiff,
+    Map<String, FieldDiff> representativeDiff,
+    Map<String, FieldDiff> accountDiff,
+    Map<String, FieldDiff> roleDiff,
+    Map<String, FieldDiff> superRoleDiff,
+    FieldDiff superRoleRolesDiff
+) {
+}
+```
+
+В Java не придётся:
+
+- Загружать все шесть таблиц из обеих схем.
+- Собирать графы объектов.
+- Создавать `Map<Long, Permission>` для каждого источника.
+- Реализовывать компараторы.
+- Самостоятельно обрабатывать вложенные коллекции ролей.
 
 ---
 
-## 4. Вариант №3. FULL OUTER JOIN + JSONB — для универсального решения
+## 9. А теперь важный момент — как я бы оптимизировал это для больших объёмов
 
-**Вот этот вариант я бы рассмотрел для вашей архитектуры в первую очередь**, если результат сверки необходимо передавать в Java, отображать в интерфейсе или сохранять в историю.
+У предыдущего решения есть потенциальный недостаток. Если у вас миллион полномочий, PostgreSQL может потребоваться сформировать миллионы JSONB-объектов для сравнения.
 
-PostgreSQL позволяет преобразовать всю запись таблицы в JSONB через `to_jsonb()` и исключить из сравнения технические поля.
+Поэтому для больших объёмов я бы рассмотрел **двухэтапную сверку**.
 
-Например, для вашей таблицы `representative_permission`:
+### Этап 1. Найти ID расходящихся полномочий
+
+Сравниваем непосредственно поля без преобразования в JSONB.
+
+Для примера возьмём полномочия, представителей и счета.
 
 ```sql
 WITH credentials_data AS (
     SELECT
-        id,
-        to_jsonb(p)
-            - 'date_created'
-            - 'date_modified' AS data
+        p.id,
+        p.representative_id,
+        p.representative_account_id,
+        p.role_id,
+        p.role_type,
+        p.date_valid_from,
+        p.date_valid_to,
+        p.event_date,
+
+        r.id AS rep_id,
+        r.person_id,
+        r.organization_id,
+        r.relation_type,
+        r.member_sign_lock,
+        r.guid AS representative_guid,
+
+        a.id AS account_id,
+        a.account_number,
+        a.lock_sign,
+        a.guid AS account_guid
+
     FROM credentials.representative_permission p
+
+    LEFT JOIN credentials.representative r
+        ON r.id = p.representative_id
+
+    LEFT JOIN credentials.representative_account a
+        ON a.id = p.representative_account_id
 ),
+
 snapshot_data AS (
     SELECT
-        id,
-        to_jsonb(p)
-            - 'date_created'
-            - 'date_modified' AS data
+        p.id,
+        p.representative_id,
+        p.representative_account_id,
+        p.role_id,
+        p.role_type,
+        p.date_valid_from,
+        p.date_valid_to,
+        p.event_date,
+
+        r.id AS rep_id,
+        r.person_id,
+        r.organization_id,
+        r.relation_type,
+        r.member_sign_lock,
+        r.guid AS representative_guid,
+
+        a.id AS account_id,
+        a.account_number,
+        a.lock_sign,
+        a.guid AS account_guid
+
     FROM cash_console.representative_permission p
+
+    LEFT JOIN cash_console.representative r
+        ON r.id = p.representative_id
+
+    LEFT JOIN cash_console.representative_account a
+        ON a.id = p.representative_account_id
 )
 
 SELECT
-    'representative_permission' AS table_name,
-
-    COALESCE(c.id, s.id) AS entity_id,
-
-    CASE
-        WHEN c.id IS NULL
-            THEN 'EXTRA_IN_CASH_CONSOLE'
-        WHEN s.id IS NULL
-            THEN 'MISSING_IN_CASH_CONSOLE'
-        ELSE 'MODIFIED'
-    END AS diff_type,
-
-    c.data AS credentials_data,
-    s.data AS snapshot_data
+    COALESCE(c.id, s.id) AS permission_id
 
 FROM credentials_data c
 
@@ -236,607 +546,83 @@ FULL OUTER JOIN snapshot_data s
 
 WHERE c.id IS NULL
    OR s.id IS NULL
-   OR c.data IS DISTINCT FROM s.data;
+   OR c IS DISTINCT FROM s;
 ```
 
-### Что получим в результате
+Здесь обратите внимание на последнюю строку:
 
-Например:
+```sql
+OR c IS DISTINCT FROM s
+```
 
-| table_name | entity_id | diff_type | credentials_data | snapshot_data |
-|---|---|---|---|---|
-| representative_permission | 101 | MODIFIED | `{"role_id":5}` | `{"role_id":7}` |
-| representative_permission | 102 | MISSING_IN_CASH_CONSOLE | `{"role_id":3}` | `NULL` |
-| representative_permission | 103 | EXTRA_IN_CASH_CONSOLE | `NULL` | `{"role_id":8}` |
+PostgreSQL позволяет сравнивать целые составные строки, если их структуры и типы полей совместимы.
 
-JSON для примера сократил. Фактически там будут все включённые в сравнение поля.
+То есть не нужно повторно перечислять все поля для сравнения.
 
-### Преимущества
+Для полной реализации аналогично добавляются роли и суперроли с предварительной агрегацией их состава.
 
-- Не нужно перечислять все поля таблицы.
-- Можно использовать одинаковую структуру результата для всех шести таблиц.
-- При добавлении нового столбца он автоматически попадёт в сравнение.
-- Можно исключать технические поля.
-- Удобно обрабатывать результат в Java.
+### Этап 2. Получить детализацию только по найденным ID
 
-### Недостаток
+Для найденных полномочий уже формируем JSONB с детализацией расхождений.
 
-Преобразование каждой строки в JSONB создаёт дополнительную нагрузку на CPU и память БД. На больших объёмах сравнение через `ROW(...)` может оказаться существенно быстрее.
+Например, из 1 000 000 полномочий нашли 150 изменённых — тогда детальный JSON формируем только для этих 150.
 
-Поэтому для production я бы совместил второй и третий варианты.
+Оба этапа можно выполнить в одной транзакции непосредственно в PostgreSQL, без передачи промежуточного списка ID в Java.
 
 ---
 
-## 5. Оптимальный вариант — сравнивать поля и возвращать JSON только для расхождений
+## 10. Ещё один вариант оптимизации именно для вашей модели
 
-Например, для вашей основной таблицы полномочий `representative_permission`:
+У вас есть связанные сущности, которые могут использоваться сразу несколькими полномочиями.
 
-```sql
-SELECT
-    'representative_permission' AS table_name,
+Например, одна роль может быть назначена 100 000 полномочий. Если у неё изменилось описание, то при сравнении полных сущностей это описание будет сравниваться 100 000 раз.
 
-    COALESCE(c.id, s.id)::text AS entity_id,
+Можно построить сверку иначе:
 
-    CASE
-        WHEN c.id IS NULL
-            THEN 'EXTRA_IN_CASH_CONSOLE'
-        WHEN s.id IS NULL
-            THEN 'MISSING_IN_CASH_CONSOLE'
-        ELSE 'MODIFIED'
-    END AS diff_type,
-
-    to_jsonb(c)
-        - 'date_created'
-        - 'date_modified' AS credentials_data,
-
-    to_jsonb(s)
-        - 'date_created'
-        - 'date_modified' AS snapshot_data
-
-FROM credentials.representative_permission c
-
-FULL OUTER JOIN cash_console.representative_permission s
-    ON c.id = s.id
-
-WHERE c.id IS NULL
-   OR s.id IS NULL
-   OR ROW(
-        c.representative_id,
-        c.representative_account_id,
-        c.role_id,
-        c.role_type,
-        c.date_valid_from,
-        c.date_valid_to,
-        c.event_date
-   ) IS DISTINCT FROM ROW(
-        s.representative_id,
-        s.representative_account_id,
-        s.role_id,
-        s.role_type,
-        s.date_valid_from,
-        s.date_valid_to,
-        s.event_date
-   );
-```
-
-Здесь сравнение происходит по исходным типам PostgreSQL, а JSON формируется в результирующей выборке для найденных расхождений.
-
-Обратите внимание, что `entity_id` привожу к `text`, поскольку у вас в одних таблицах первичный ключ `uuid`, а в других — `bigint`. Это позволит унифицировать результат.
-
-## 6. Можно сразу возвращать только отличающиеся поля
-
-Я бы пошёл ещё дальше и сделал результат максимально информативным.
-
-Допустим, в полномочии отличаются только `role_id` и `date_valid_to`.
-
-Хотелось бы получить в Java такой объект:
-
-```json
-{
-  "tableName": "representative_permission",
-  "entityId": "12345",
-  "diffType": "MODIFIED",
-  "differences": {
-    "role_id": {
-      "credentials": 10,
-      "cash_console": 15
-    },
-    "date_valid_to": {
-      "credentials": "2027-01-01",
-      "cash_console": null
-    }
-  }
-}
-```
-
-Это тоже можно реализовать непосредственно средствами PostgreSQL.
-
-```sql
-WITH diff AS (
-    SELECT
-        COALESCE(c.id, s.id)::text AS entity_id,
-
-        CASE
-            WHEN c.id IS NULL
-                THEN 'EXTRA_IN_CASH_CONSOLE'
-            WHEN s.id IS NULL
-                THEN 'MISSING_IN_CASH_CONSOLE'
-            ELSE 'MODIFIED'
-        END AS diff_type,
-
-        to_jsonb(c)
-            - 'date_created'
-            - 'date_modified' AS original,
-
-        to_jsonb(s)
-            - 'date_created'
-            - 'date_modified' AS snapshot
-
-    FROM credentials.representative_permission c
-
-    FULL OUTER JOIN cash_console.representative_permission s
-        ON c.id = s.id
-
-    WHERE c.id IS NULL
-       OR s.id IS NULL
-       OR ROW(
-            c.representative_id,
-            c.representative_account_id,
-            c.role_id,
-            c.role_type,
-            c.date_valid_from,
-            c.date_valid_to,
-            c.event_date
-       ) IS DISTINCT FROM ROW(
-            s.representative_id,
-            s.representative_account_id,
-            s.role_id,
-            s.role_type,
-            s.date_valid_from,
-            s.date_valid_to,
-            s.event_date
-       )
-)
-
-SELECT
-    'representative_permission' AS table_name,
-    d.entity_id,
-    d.diff_type,
-
-    (
-        SELECT jsonb_object_agg(
-            field_name,
-            jsonb_build_object(
-                'credentials', d.original -> field_name,
-                'cash_console', d.snapshot -> field_name
-            )
-        )
-        FROM jsonb_object_keys(
-            COALESCE(d.original, '{}'::jsonb)
-            ||
-            COALESCE(d.snapshot, '{}'::jsonb)
-        ) AS fields(field_name)
-
-        WHERE d.original -> field_name
-              IS DISTINCT FROM
-              d.snapshot -> field_name
-    ) AS differences
-
-FROM diff d;
-```
-
-Для изменённых записей вернутся только отличающиеся поля. Для отсутствующих или лишних — все поля соответствующей записи.
-
-В таком случае Java вообще не потребуется реализовывать логику сравнения объектов.
-
----
-
-## 7. Как бы я организовал архитектуру целиком
-
-С учётом того, что снапшот приходит по Kafka, я бы сделал следующий процесс.
+1. Найти изменившиеся `representative`.
+2. Найти изменившиеся `representative_account`.
+3. Найти изменившиеся `representative_role`.
+4. Найти изменившиеся `representative_super_role`.
+5. Найти изменившийся состав суперролей.
+6. Найти изменившиеся `representative_permission`.
+7. По связям определить все затронутые `permission_id` из обеих схем.
+8. Для полученного набора полномочий сформировать детальный отчёт.
 
 ```mermaid
 flowchart TD
-    A["Запрос на получение снапшота"] --> B["Создание snapshot_id"]
-    B --> C["Получение сообщений Kafka"]
-    C --> D["Загрузка данных в cash_console"]
-    D --> E{"Снапшот полностью загружен?"}
-    E -->|Нет| C
-    E -->|Да| F["Запуск SQL-сверки"]
-    G[("credentials")] --> F
-    H[("cash_console")] --> F
-    F --> I{"Есть расхождения?"}
-    I -->|Нет| J["Статус SUCCESS"]
-    I -->|Да| K["Сохранение расхождений"]
-    K --> L["Статус COMPLETED_WITH_DIFF"]
-    L --> M["Получение отчёта через Java API"]
+    A["Сравнение представителей"] --> G["Затронутые permission_id"]
+    B["Сравнение счетов"] --> G
+    C["Сравнение ролей"] --> F["Определение затронутых суперролей"]
+    C --> G
+    D["Сравнение суперролей"] --> F
+    E["Сравнение состава суперролей"] --> F
+    F --> G
+    H["Сравнение самих полномочий"] --> G
+    G --> I["Объединение уникальных permission_id"]
+    I --> J["Детализация расхождений"]
+    J --> K["Сохранение результата сверки"]
 ```
 
-### На стороне БД
+Этот вариант сложнее в реализации, но может оказаться наиболее эффективным при большом количестве переиспользуемых связанных сущностей.
 
-Я бы создал отдельные представления:
+## 11. Моя итоговая рекомендация
 
-```sql
-cash_console.v_representative_diff
+Я бы выбирал между следующими подходами.
 
-cash_console.v_representative_account_diff
+| Подход | Сложность разработки | Потенциальная производительность |
+|---|---|---|
+| Загрузить всё в Java | Средняя | Низкая на больших объёмах |
+| Сравнивать полные JSONB-объекты в БД | Низкая | Средняя |
+| Сравнивать типизированные строки в БД | Средняя | Высокая |
+| Сравнивать таблицы отдельно и собирать затронутые permission_id | Высокая | Потенциально самая высокая при большом переиспользовании данных |
 
-cash_console.v_representative_permission_diff
+**Для вашего проекта я бы начал с двух представлений с типизированными полями, `FULL OUTER JOIN` по `permission_id` и формированием JSONB для найденных расхождений.** Это хороший баланс между производительностью и поддерживаемостью кода.
 
-cash_console.v_representative_role_diff
+Но перед окончательным проектированием SQL мне хотелось бы уточнить ещё четыре момента:
 
-cash_console.v_representative_super_role_diff
+1. **Какие реальные значения принимает `role_type`?** Правильно ли я понял связь с `representative_role` и `representative_super_role`?
+2. **Сколько примерно записей в `representative_permission`?** 10 тысяч, 100 тысяч, миллион, десятки миллионов?
+3. **Вам необходимо знать конкретные отличающиеся поля и их значения или достаточно получить список `permission_id`, по которым есть хотя бы одно расхождение?**
+4. **Справочники ролей и суперролей тоже приходят в составе снапшота и подлежат сравнению?**
 
-cash_console.v_representative_permission_role2superrole_diff
-```
-
-Каждое представление возвращает одинаковую структуру:
-
-```sql
-table_name   text
-entity_id    text
-diff_type    text
-differences  jsonb
-```
-
-И одно общее представление:
-
-```sql
-CREATE OR REPLACE VIEW cash_console.v_permissions_diff AS
-
-SELECT *
-FROM cash_console.v_representative_diff
-
-UNION ALL
-
-SELECT *
-FROM cash_console.v_representative_account_diff
-
-UNION ALL
-
-SELECT *
-FROM cash_console.v_representative_permission_diff
-
-UNION ALL
-
-SELECT *
-FROM cash_console.v_representative_role_diff
-
-UNION ALL
-
-SELECT *
-FROM cash_console.v_representative_super_role_diff
-
-UNION ALL
-
-SELECT *
-FROM cash_console.v_representative_permission_role2superrole_diff;
-```
-
-После этого на стороне Java можно выполнять один запрос:
-
-```sql
-SELECT *
-FROM cash_console.v_permissions_diff;
-```
-
-Или получать только статистику:
-
-```sql
-SELECT
-    table_name,
-    diff_type,
-    COUNT(*) AS diff_count
-FROM cash_console.v_permissions_diff
-GROUP BY table_name, diff_type
-ORDER BY table_name, diff_type;
-```
-
-Например:
-
-| Таблица | Тип расхождения | Количество |
-|---|---|---:|
-| representative | MODIFIED | 12 |
-| representative | MISSING_IN_CASH_CONSOLE | 3 |
-| representative_account | MODIFIED | 5 |
-| representative_permission | EXTRA_IN_CASH_CONSOLE | 17 |
-| representative_permission | MODIFIED | 145 |
-
-Обычный `VIEW` выполняет сверку при каждом обращении. Поэтому, если предполагается просмотр результатов через интерфейс, лучше сохранять результаты сверки отдельно.
-
-## 8. Хранение истории сверок
-
-Я бы завёл две дополнительные таблицы.
-
-### Таблица запусков сверки
-
-```sql
-CREATE TABLE cash_console.reconciliation (
-    id              uuid PRIMARY KEY,
-    snapshot_id     uuid NOT NULL,
-    status          varchar(50) NOT NULL,
-    started_at      timestamptz NOT NULL DEFAULT now(),
-    finished_at     timestamptz,
-    diff_count      bigint,
-    error_message   text
-);
-```
-
-### Таблица найденных расхождений
-
-```sql
-CREATE TABLE cash_console.reconciliation_diff (
-    id                  bigint GENERATED ALWAYS AS IDENTITY
-                        PRIMARY KEY,
-
-    reconciliation_id   uuid NOT NULL
-        REFERENCES cash_console.reconciliation(id),
-
-    table_name          varchar(100) NOT NULL,
-    entity_id           text NOT NULL,
-    diff_type           varchar(50) NOT NULL,
-    differences         jsonb,
-
-    created_at          timestamptz NOT NULL DEFAULT now()
-);
-
-CREATE INDEX idx_reconciliation_diff_search
-    ON cash_console.reconciliation_diff (
-        reconciliation_id,
-        table_name,
-        diff_type
-    );
-```
-
-И тогда можно вообще не гонять результаты сверки через Java для сохранения.
-
-```sql
-INSERT INTO cash_console.reconciliation_diff (
-    reconciliation_id,
-    table_name,
-    entity_id,
-    diff_type,
-    differences
-)
-SELECT
-    :reconciliationId,
-    table_name,
-    entity_id,
-    diff_type,
-    differences
-FROM cash_console.v_permissions_diff;
-```
-
-Всё происходит внутри PostgreSQL.
-
-Java только инициирует процесс и получает количество найденных расхождений.
-
-При этом можно:
-
-- Хранить историю сверок.
-- Получать результаты с пагинацией.
-- Фильтровать по таблицам и типам расхождений.
-- Формировать отчёты.
-- Анализировать динамику расхождений между снапшотами.
-
----
-
-## 9. Как будет выглядеть Java-код
-
-Если у вас Spring Boot, то я бы использовал `NamedParameterJdbcTemplate` и native SQL.
-
-Для такой задачи загружать JPA-сущности нет необходимости.
-
-```java
-public enum DiffType {
-    MISSING_IN_CASH_CONSOLE,
-    EXTRA_IN_CASH_CONSOLE,
-    MODIFIED
-}
-```
-
-```java
-public record ReconciliationDiffDto(
-    String tableName,
-    String entityId,
-    DiffType diffType,
-    JsonNode differences
-) {
-}
-```
-
-Репозиторий:
-
-```java
-@Repository
-@RequiredArgsConstructor
-public class ReconciliationRepository {
-
-    private final NamedParameterJdbcTemplate jdbcTemplate;
-
-    public int saveDifferences(UUID reconciliationId) {
-
-        String sql = """
-            INSERT INTO cash_console.reconciliation_diff (
-                reconciliation_id,
-                table_name,
-                entity_id,
-                diff_type,
-                differences
-            )
-            SELECT
-                :reconciliationId,
-                table_name,
-                entity_id,
-                diff_type,
-                differences
-            FROM cash_console.v_permissions_diff
-            """;
-
-        return jdbcTemplate.update(
-            sql,
-            Map.of("reconciliationId", reconciliationId)
-        );
-    }
-}
-```
-
-Сервис:
-
-```java
-@Service
-@RequiredArgsConstructor
-public class ReconciliationService {
-
-    private final ReconciliationRepository repository;
-
-    @Transactional(isolation = Isolation.REPEATABLE_READ)
-    public int reconcile(UUID reconciliationId) {
-        return repository.saveDifferences(reconciliationId);
-    }
-}
-```
-
-Здесь предполагается, что запись запуска уже создана и нужный снапшот полностью загружен и изолирован от следующей загрузки.
-
----
-
-## 10. Важные нюансы именно в вашей задаче
-
-Есть несколько моментов, которые я бы обязательно проработал до реализации. От них зависит корректность всей сверки.
-
-### 10.1. Совпадают ли первичные ключи в обеих схемах?
-
-Это самый важный вопрос.
-
-Например, в `representative_permission` у вас:
-
-```sql
-id bigint
-```
-
-Если `id` приходит по Kafka из исходной системы и сохраняется без изменений, то отлично, сравниваем по нему.
-
-Если при загрузке снапшота генерируется новый `id`, то сравнение по нему даст некорректный результат.
-
-Тогда нужно подбирать бизнес-ключи.
-
-| Таблица | Возможный бизнес-ключ, если ID различаются |
-|---|---|
-| `representative` | `person_id + organization_id + relation_type` |
-| `representative_account` | `account_number` или `guid` |
-| `representative_permission` | Представитель + счёт + роль + тип роли, возможно период действия |
-| `representative_role` | `code` |
-| `representative_super_role` | `code` |
-| `representative_permission_role2superrole` | `super_role_id + role_id`, если ID ролей общие |
-
-Это предполагаемые ключи. Их уникальность необходимо подтвердить бизнес-логикой. Если идентификаторы связанных сущностей тоже различаются, сначала нужно сопоставить сами сущности.
-
-### 10.2. Какие поля действительно нужно сравнивать?
-
-Я бы отдельно согласовал правила сравнения.
-
-| Поле | Рекомендация |
-|---|---|
-| `date_created` | Исключить, если формируется при загрузке |
-| `date_modified` | Исключить, если формируется при загрузке |
-| `event_date` | Зависит от бизнес-логики события |
-| `date_valid_from` | Сравнивать |
-| `date_valid_to` | Сравнивать |
-| `member_sign_lock` | Сравнивать |
-| `lock_sign` | Сравнивать |
-| `role_id` | Сравнивать при общих идентификаторах |
-| `role_type` | Сравнивать |
-| `guid` | Сравнивать, если приходит из источника |
-
-Также нужно учитывать точность `timestamp`, поскольку в процессе передачи через Kafka могут теряться микросекунды.
-
-### 10.3. Согласованность снапшота — критически важный момент
-
-Представим ситуацию:
-
-| Время | Событие |
-|---|---|
-| 12:00 | Начали формировать снапшот |
-| 12:01 | В `credentials` изменились полномочия пользователя |
-| 12:03 | Снапшот полностью пришёл по Kafka |
-| 12:04 | Запустили сверку |
-
-В результате вы получите расхождение, хотя данные могли быть абсолютно корректными на момент формирования снапшота.
-
-Поэтому желательно иметь:
-
-- `snapshot_id` — идентификатор выгрузки.
-- `snapshot_created_at` — момент, на который сформированы данные.
-- Признак завершения загрузки всех частей снапшота.
-- Контроль ожидаемого количества записей по таблицам.
-- Возможность получить состояние `credentials` на тот же момент времени, если нужна исторически точная сверка.
-
-Сам по себе `REPEATABLE READ` обеспечит согласованность чтения во время сверки, но не восстановит состояние `credentials` на момент формирования снапшота.
-
-Если историю изменений получить невозможно, нужно учитывать, что результат показывает расхождения с текущим состоянием источника.
-
-### 10.4. Изоляция разных снапшотов
-
-На скриншотах я не вижу поля `snapshot_id` в таблицах `cash_console`.
-
-Если перед каждой загрузкой таблицы полностью очищаются, а параллельные загрузки исключены, можно оставить текущую структуру и гарантировать, что следующая загрузка начнётся только после окончания сверки.
-
-Если же возможны параллельные запросы снапшотов, я бы добавил `snapshot_id` в таблицы загрузки и пересмотрел первичные и внешние ключи с учётом этого поля.
-
-Например:
-
-```sql
-PRIMARY KEY (snapshot_id, id)
-```
-
-Тогда сравнивать можно будет конкретную выгрузку.
-
-Если снапшот формируется только для определённой организации или пользователя, нужно также ограничить выборку из `credentials` тем же набором пользователей и организаций. Иначе все остальные записи будут ошибочно считаться отсутствующими.
-
-### 10.5. Производительность
-
-У вас уже есть первичные ключи и индексы. Для начала я бы не создавал дополнительные индексы под сверку.
-
-При полном сравнении больших таблиц PostgreSQL может выбрать `Hash Full Join` или `Merge Full Join`. Последовательное чтение таблиц при такой задаче вполне нормально.
-
-После реализации стоит проверить план на реальных объёмах:
-
-```sql
-EXPLAIN (ANALYZE, BUFFERS)
-SELECT *
-FROM cash_console.v_permissions_diff;
-```
-
-Если объёмы составляют десятки миллионов записей, тогда уже можно рассматривать пакетную сверку по диапазонам ключей, партиционирование и другие оптимизации.
-
-Сравнение через MD5-хеши я бы на первом этапе не вводил. Вычисление хешей на лету также требует ресурсов, а прямое сравнение типизированных полей не имеет риска коллизий.
-
----
-
-## 11. Что я бы в итоге выбрал для вашего проекта
-
-| Компонент | Реализация |
-|---|---|
-| Получение снапшота | Kafka Consumer |
-| Загрузка снапшота | Существующие таблицы `cash_console` |
-| Сравнение | PostgreSQL |
-| Алгоритм | `FULL OUTER JOIN` + `ROW IS DISTINCT FROM` |
-| Формат расхождений | JSONB с отличающимися полями |
-| Организация SQL | 6 отдельных VIEW + 1 объединяющий VIEW |
-| Хранение результатов | `reconciliation` и `reconciliation_diff` |
-| Запуск сверки | Java + JdbcTemplate |
-| Получение результатов | REST API с пагинацией |
-| Управление миграциями | Liquibase, судя по структуре вашего проекта |
-
-**Я бы оставил Java управление процессом сверки, а всю вычислительную часть перенёс в PostgreSQL.**
-
-Причём для окончательного выбора реализации мне бы хотелось уточнить пять моментов:
-
-1. **ID записей в `credentials` и `cash_console` гарантированно совпадают?** В том числе `bigint` в `representative_permission`?
-2. **Какие примерно объёмы данных?** Десятки тысяч, миллионы или десятки миллионов записей?
-3. **Снапшот приходит целиком по всем пользователям или по конкретному пользователю/организации?**
-4. **Перед получением нового снапшота таблицы `cash_console` очищаются полностью или данные обновляются через upsert?**
-5. **Нужно сравнивать физическое содержимое всех шести таблиц или именно итоговые полномочия пользователей с учётом суперролей, блокировок и сроков действия?**
-
-Последний вопрос особенно интересен. Поскольку у вас есть `representative_permission_role2superrole`, возможна ситуация, когда записи в таблицах отличаются, но фактические полномочия пользователя одинаковые. И наоборот, изменение состава одной суперроли может затронуть тысячи пользователей. Для такой задачи я бы предусмотрел ещё один уровень сверки — сравнение фактических полномочий пользователей после раскрытия суперролей.
+Особенно важен третий пункт. Если на выходе нужен только список ID расходящихся полномочий, решение можно существенно упростить и вообще обойтись без JSONB и дополнительных SQL-функций.
