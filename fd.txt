@@ -104,6 +104,7 @@ WITH role_sets AS (
     FROM compared
     WHERE match_result_status_code <> 'MISMATCH' OR cardinality(diff_columns) > 0
 )
+INSERT INTO cash_console.match_result (permission_id, match_result_status_code, diff_columns)
 SELECT permission_id, match_result_status_code, diff_columns
 FROM differences
-ORDER BY permission_id;
+RETURNING permission_id, match_result_status_code, diff_columns;
