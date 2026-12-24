@@ -1,715 +1,109 @@
-Понял. Тогда JSONB можно полностью исключить из процесса сверки, включая промежуточные преобразования данных.
-
-**Сравниваем непосредственно значения колонок исходных таблиц `credentials` и `cash_console` средствами PostgreSQL, а в `match_result` сохраняем только результат сверки и массив наименований отличающихся колонок.**
-
-Причём можно обойтись без дополнительных представлений, временных таблиц и хранимых функций.
-
-## 1. Итоговая структура match_result
-
-| Название атрибута | Тип данных | Описание |
-|---|---|---|
-| `id` | uuid | Идентификатор записи |
-| `permission_id` | bigint | Идентификатор полномочия |
-| `match_date` | timestamptz | Дата и время сверки |
-| `match_result_status_code` | varchar(50) | Статус результата сверки |
-| `diff_columns` | text[] | Массив наименований колонок с расхождениями |
-
-```sql
-CREATE TABLE cash_console.match_result
-(
-    id                       uuid NOT NULL
-        DEFAULT gen_random_uuid(),
-
-    permission_id            bigint NOT NULL,
-
-    match_date               timestamptz NOT NULL
-        DEFAULT statement_timestamp(),
-
-    match_result_status_code varchar(50) NOT NULL,
-
-    diff_columns             text[] NOT NULL
-        DEFAULT ARRAY[]::text[],
-
-    PRIMARY KEY (id),
-
-    FOREIGN KEY (match_result_status_code)
-        REFERENCES cash_console.match_result_status (code)
-);
-```
-
-Если необходимо хранить историю нескольких выгрузок, дополнительно рекомендую добавить `snapshot_id`.
-
-Тип `permission_id` использую `bigint` согласно вашему DDL `representative_permission`, хотя в документации на `match_result` указан `uuid`.
-
-## 2. Как будет выглядеть результат сверки
-
-| permission_id | match_result_status_code | diff_columns |
-|---:|---|---|
-| 1001 | SUCCESS | `{}` |
-| 1002 | MISMATCH | `{representative_account.lock_sign}` |
-| 1003 | MISMATCH | `{representative.member_sign_lock, representative_permission.role_id}` |
-| 1004 | NOT_FOUND_IN_CREDENTIALS | `{}` |
-| 1005 | NOT_FOUND_IN_SNAPSHOT | `{}` |
-| 1006 | MISMATCH | `{representative_permission.date_valid_from, representative_permission.date_valid_to}` |
-
-Статусы, кроме `SUCCESS`, пока условные, поскольку вашего справочника `match_result_status` я не видел.
-
-## 3. Реализация сравнения на уровне БД
-
-Я бы использовал следующую конструкцию:
-
-- `FULL OUTER JOIN` для сопоставления полномочий по `id`.
-- `LEFT JOIN` для получения связанных сущностей.
-- `IS DISTINCT FROM` для сравнения исходных значений с корректной обработкой `NULL`.
-- `ARRAY` для формирования массива отличающихся полей.
-- `array_remove()` для удаления пустых элементов массива.
-- `cardinality()` для определения наличия расхождений.
-- `INSERT INTO ... SELECT` для сохранения результата.
-
-Всё выполняется одним SQL-запросом.
-
-### Шаг 1. Получаем данные из credentials
-
-```sql
-WITH credentials_data AS (
-    SELECT
-        p.id,
-        p.representative_id,
-        p.representative_account_id,
-        p.role_id,
-        p.role_type,
-        p.date_valid_from,
-        p.date_valid_to,
-        p.event_date,
-
-        rep.id                  AS rep_id,
-        rep.person_id,
-        rep.organization_id,
-        rep.relation_type,
-        rep.member_sign_lock,
-        rep.guid                AS representative_guid,
-
-        acc.id                  AS account_id,
-        acc.account_number,
-        acc.lock_sign,
-        acc.guid                AS account_guid,
-
-        r.role_id               AS linked_role_id,
-        r.code                  AS role_code,
-        r.description           AS role_description,
-
-        sr.super_role_id,
-        sr.code                 AS super_role_code,
-        sr.description          AS super_role_description
-
-    FROM credentials.representative_permission p
-
-    LEFT JOIN credentials.representative rep
-        ON rep.id = p.representative_id
-
-    LEFT JOIN credentials.representative_account acc
-        ON acc.id = p.representative_account_id
-
-    LEFT JOIN credentials.representative_role r
-        ON r.role_id = p.role_id
-        AND p.role_type = 'ROLE'
-
-    LEFT JOIN credentials.representative_super_role sr
-        ON sr.super_role_id = p.role_id
-        AND p.role_type = 'SUPER_ROLE'
-),
-```
-
-### Шаг 2. Аналогично получаем данные из cash_console
-
-```sql
-snapshot_data AS (
-    SELECT
-        p.id,
-        p.representative_id,
-        p.representative_account_id,
-        p.role_id,
-        p.role_type,
-        p.date_valid_from,
-        p.date_valid_to,
-        p.event_date,
-
-        rep.id                  AS rep_id,
-        rep.person_id,
-        rep.organization_id,
-        rep.relation_type,
-        rep.member_sign_lock,
-        rep.guid                AS representative_guid,
-
-        acc.id                  AS account_id,
-        acc.account_number,
-        acc.lock_sign,
-        acc.guid                AS account_guid,
-
-        r.role_id               AS linked_role_id,
-        r.code                  AS role_code,
-        r.description           AS role_description,
-
-        sr.super_role_id,
-        sr.code                 AS super_role_code,
-        sr.description          AS super_role_description
-
-    FROM cash_console.representative_permission p
-
-    LEFT JOIN cash_console.representative rep
-        ON rep.id = p.representative_id
-
-    LEFT JOIN cash_console.representative_account acc
-        ON acc.id = p.representative_account_id
-
-    LEFT JOIN cash_console.representative_role r
-        ON r.role_id = p.role_id
-        AND p.role_type = 'ROLE'
-
-    LEFT JOIN cash_console.representative_super_role sr
-        ON sr.super_role_id = p.role_id
-        AND p.role_type = 'SUPER_ROLE'
-),
-```
-
-Здесь и далее предполагаю, что `ROLE` и `SUPER_ROLE` — значения вашего `role_type`. Их нужно заменить на фактические.
-
-### Шаг 3. Сравниваем состав суперролей
-
-Поскольку в `representative_permission_role2superrole` одной суперроли может соответствовать несколько ролей, эту таблицу нужно обработать отдельно.
-
-```sql
-credentials_super_roles AS (
-    SELECT
-        super_role_id,
-        array_agg(role_id ORDER BY role_id) AS role_ids
+WITH role_sets AS (
+    SELECT super_role_id, array_agg(role_id ORDER BY role_id) AS role_ids
     FROM credentials.representative_permission_role2superrole
     GROUP BY super_role_id
-),
-
-snapshot_super_roles AS (
-    SELECT
-        super_role_id,
-        array_agg(role_id ORDER BY role_id) AS role_ids
+), snapshot_role_sets AS (
+    SELECT super_role_id, array_agg(role_id ORDER BY role_id) AS role_ids
     FROM cash_console.representative_permission_role2superrole
     GROUP BY super_role_id
-),
-```
-
-Например:
-
-| super_role_id | credentials role_ids | cash_console role_ids | Результат |
-|---:|---|---|---|
-| 1 | `{1,2,3}` | `{1,2,3}` | Совпадает |
-| 2 | `{4,5,6}` | `{4,5}` | Расхождение |
-| 3 | `{7,8}` | `{7,8,9}` | Расхождение |
-
-Сортировка внутри `array_agg` обязательна для корректного сравнения состава независимо от порядка строк.
-
-Дополнительно можно проверять атрибуты ролей, входящих в одну и ту же суперроль:
-
-```sql
-super_role_details_diff AS (
-    SELECT
-        cm.super_role_id,
-
-        bool_or(
-            cr.role_id IS DISTINCT FROM sr.role_id
-        ) AS role_presence_diff,
-
-        bool_or(
-            cr.code IS DISTINCT FROM sr.code
-        ) AS role_code_diff,
-
-        bool_or(
-            cr.description IS DISTINCT FROM sr.description
-        ) AS role_description_diff
-
-    FROM credentials.representative_permission_role2superrole cm
-
-    JOIN cash_console.representative_permission_role2superrole sm
-        ON sm.super_role_id = cm.super_role_id
-        AND sm.role_id = cm.role_id
-
-    LEFT JOIN credentials.representative_role cr
-        ON cr.role_id = cm.role_id
-
-    LEFT JOIN cash_console.representative_role sr
-        ON sr.role_id = sm.role_id
-
-    GROUP BY cm.super_role_id
-),
-```
-
-### Шаг 4. Формируем массив отличающихся колонок
-
-Вот основная часть сверки.
-
-```sql
-compared AS (
-    SELECT
-        COALESCE(c.id, s.id) AS permission_id,
-
-        c.id AS credentials_id,
-        s.id AS snapshot_id,
-
-        CASE
-            WHEN c.id IS NULL OR s.id IS NULL
-                THEN ARRAY[]::text[]
-
-            ELSE array_remove(
-                ARRAY[
-                    -- representative_permission
-
-                    CASE WHEN c.representative_id
-                        IS DISTINCT FROM s.representative_id
-                    THEN 'representative_permission.representative_id'
-                    END,
-
-                    CASE WHEN c.representative_account_id
-                        IS DISTINCT FROM s.representative_account_id
-                    THEN 'representative_permission.representative_account_id'
-                    END,
-
-                    CASE WHEN c.role_id
-                        IS DISTINCT FROM s.role_id
-                    THEN 'representative_permission.role_id'
-                    END,
-
-                    CASE WHEN c.role_type
-                        IS DISTINCT FROM s.role_type
-                    THEN 'representative_permission.role_type'
-                    END,
-
-                    CASE WHEN c.date_valid_from
-                        IS DISTINCT FROM s.date_valid_from
-                    THEN 'representative_permission.date_valid_from'
-                    END,
-
-                    CASE WHEN c.date_valid_to
-                        IS DISTINCT FROM s.date_valid_to
-                    THEN 'representative_permission.date_valid_to'
-                    END,
-
-                    CASE WHEN c.event_date
-                        IS DISTINCT FROM s.event_date
-                    THEN 'representative_permission.event_date'
-                    END,
-
-                    -- representative
-
-                    CASE WHEN c.rep_id
-                        IS DISTINCT FROM s.rep_id
-                    THEN 'representative.id'
-                    END,
-
-                    CASE WHEN c.person_id
-                        IS DISTINCT FROM s.person_id
-                    THEN 'representative.person_id'
-                    END,
-
-                    CASE WHEN c.organization_id
-                        IS DISTINCT FROM s.organization_id
-                    THEN 'representative.organization_id'
-                    END,
-
-                    CASE WHEN c.relation_type
-                        IS DISTINCT FROM s.relation_type
-                    THEN 'representative.relation_type'
-                    END,
-
-                    CASE WHEN c.member_sign_lock
-                        IS DISTINCT FROM s.member_sign_lock
-                    THEN 'representative.member_sign_lock'
-                    END,
-
-                    CASE WHEN c.representative_guid
-                        IS DISTINCT FROM s.representative_guid
-                    THEN 'representative.guid'
-                    END,
-
-                    -- representative_account
-
-                    CASE WHEN c.account_id
-                        IS DISTINCT FROM s.account_id
-                    THEN 'representative_account.id'
-                    END,
-
-                    CASE WHEN c.account_number
-                        IS DISTINCT FROM s.account_number
-                    THEN 'representative_account.account_number'
-                    END,
-
-                    CASE WHEN c.lock_sign
-                        IS DISTINCT FROM s.lock_sign
-                    THEN 'representative_account.lock_sign'
-                    END,
-
-                    CASE WHEN c.account_guid
-                        IS DISTINCT FROM s.account_guid
-                    THEN 'representative_account.guid'
-                    END,
-
-                    -- representative_role
-
-                    CASE WHEN c.linked_role_id
-                        IS DISTINCT FROM s.linked_role_id
-                        OR rd.role_presence_diff
-                    THEN 'representative_role.role_id'
-                    END,
-
-                    CASE WHEN c.role_code
-                        IS DISTINCT FROM s.role_code
-                        OR rd.role_code_diff
-                    THEN 'representative_role.code'
-                    END,
-
-                    CASE WHEN c.role_description
-                        IS DISTINCT FROM s.role_description
-                        OR rd.role_description_diff
-                    THEN 'representative_role.description'
-                    END,
-
-                    -- representative_super_role
-
-                    CASE WHEN c.super_role_id
-                        IS DISTINCT FROM s.super_role_id
-                    THEN 'representative_super_role.super_role_id'
-                    END,
-
-                    CASE WHEN c.super_role_code
-                        IS DISTINCT FROM s.super_role_code
-                    THEN 'representative_super_role.code'
-                    END,
-
-                    CASE WHEN c.super_role_description
-                        IS DISTINCT FROM s.super_role_description
-                    THEN 'representative_super_role.description'
-                    END,
-
-                    -- representative_permission_role2superrole
-
-                    CASE WHEN csr.role_ids
-                        IS DISTINCT FROM ssr.role_ids
-                    THEN 'representative_permission_role2superrole.role_id'
-                    END
-
-                ]::text[],
-                NULL
-            )
-        END AS diff_columns
-
-    FROM credentials_data c
-
-    FULL OUTER JOIN snapshot_data s
-        ON c.id = s.id
-
-    LEFT JOIN credentials_super_roles csr
-        ON csr.super_role_id = c.role_id
-        AND c.role_type = 'SUPER_ROLE'
-
-    LEFT JOIN snapshot_super_roles ssr
-        ON ssr.super_role_id = s.role_id
-        AND s.role_type = 'SUPER_ROLE'
-
-    LEFT JOIN super_role_details_diff rd
-        ON rd.super_role_id = c.role_id
-        AND c.role_id = s.role_id
-        AND c.role_type = 'SUPER_ROLE'
-        AND s.role_type = 'SUPER_ROLE'
+), shared_roles AS (
+    SELECT super_role_id, role_id
+    FROM credentials.representative_permission_role2superrole
+    INTERSECT
+    SELECT super_role_id, role_id
+    FROM cash_console.representative_permission_role2superrole
+), member_diff AS (
+    SELECT m.super_role_id,
+           bool_or(r.role_id IS DISTINCT FROM t.role_id) AS missing_role,
+           bool_or(r.code IS DISTINCT FROM t.code) AS code_diff,
+           bool_or(r.description IS DISTINCT FROM t.description) AS description_diff
+    FROM shared_roles m
+    LEFT JOIN credentials.representative_role r ON r.role_id = m.role_id
+    LEFT JOIN cash_console.representative_role t ON t.role_id = m.role_id
+    GROUP BY m.super_role_id
+), compared AS (
+    SELECT COALESCE(c.id, s.id) AS permission_id,
+           CASE
+               WHEN c.id IS NULL THEN 'NOT_FOUND_IN_CREDENTIALS'
+               WHEN s.id IS NULL THEN 'NOT_FOUND_IN_SNAPSHOT'
+               ELSE 'MISMATCH'
+           END AS match_result_status_code,
+           CASE WHEN c.id IS NULL OR s.id IS NULL THEN ARRAY[]::text[]
+           ELSE ARRAY(
+               SELECT d.field_name
+               FROM (VALUES
+                   ('representative_permission.representative_id',
+                    c.representative_id IS DISTINCT FROM s.representative_id),
+                   ('representative_permission.representative_account_id',
+                    c.representative_account_id IS DISTINCT FROM s.representative_account_id),
+                   ('representative_permission.role_id',
+                    c.role_id IS DISTINCT FROM s.role_id),
+                   ('representative_permission.role_type',
+                    c.role_type IS DISTINCT FROM s.role_type),
+                   ('representative_permission.date_valid_from',
+                    c.date_valid_from IS DISTINCT FROM s.date_valid_from),
+                   ('representative_permission.date_valid_to',
+                    c.date_valid_to IS DISTINCT FROM s.date_valid_to),
+                   ('representative_permission.event_date',
+                    c.event_date IS DISTINCT FROM s.event_date),
+                   ('representative.id',
+                    cp.id IS DISTINCT FROM sp.id),
+                   ('representative.person_id',
+                    cp.person_id IS DISTINCT FROM sp.person_id),
+                   ('representative.organization_id',
+                    cp.organization_id IS DISTINCT FROM sp.organization_id),
+                   ('representative.relation_type',
+                    cp.relation_type IS DISTINCT FROM sp.relation_type),
+                   ('representative.member_sign_lock',
+                    cp.member_sign_lock IS DISTINCT FROM sp.member_sign_lock),
+                   ('representative.guid',
+                    cp.guid IS DISTINCT FROM sp.guid),
+                   ('representative_account.id',
+                    ca.id IS DISTINCT FROM sa.id),
+                   ('representative_account.account_number',
+                    ca.account_number IS DISTINCT FROM sa.account_number),
+                   ('representative_account.lock_sign',
+                    ca.lock_sign IS DISTINCT FROM sa.lock_sign),
+                   ('representative_account.guid',
+                    ca.guid IS DISTINCT FROM sa.guid),
+                   ('representative_role.role_id',
+                    cr.role_id IS DISTINCT FROM sr.role_id OR md.missing_role),
+                   ('representative_role.code',
+                    cr.code IS DISTINCT FROM sr.code OR md.code_diff),
+                   ('representative_role.description',
+                    cr.description IS DISTINCT FROM sr.description OR md.description_diff),
+                   ('representative_super_role.super_role_id',
+                    cu.super_role_id IS DISTINCT FROM su.super_role_id),
+                   ('representative_super_role.code',
+                    cu.code IS DISTINCT FROM su.code),
+                   ('representative_super_role.description',
+                    cu.description IS DISTINCT FROM su.description),
+                   ('representative_permission_role2superrole.role_id',
+                    cs.role_ids IS DISTINCT FROM ss.role_ids)
+               ) AS d(field_name, changed)
+               WHERE d.changed
+               ORDER BY d.field_name
+           ) END AS diff_columns
+    FROM credentials.representative_permission c
+    FULL OUTER JOIN cash_console.representative_permission s ON s.id = c.id
+    LEFT JOIN credentials.representative cp ON cp.id = c.representative_id
+    LEFT JOIN cash_console.representative sp ON sp.id = s.representative_id
+    LEFT JOIN credentials.representative_account ca ON ca.id = c.representative_account_id
+    LEFT JOIN cash_console.representative_account sa ON sa.id = s.representative_account_id
+    LEFT JOIN credentials.representative_role cr ON cr.role_id = c.role_id AND c.role_type = 'ROLE'
+    LEFT JOIN cash_console.representative_role sr ON sr.role_id = s.role_id AND s.role_type = 'ROLE'
+    LEFT JOIN credentials.representative_super_role cu
+        ON cu.super_role_id = c.role_id AND c.role_type = 'SUPER_ROLE'
+    LEFT JOIN cash_console.representative_super_role su
+        ON su.super_role_id = s.role_id AND s.role_type = 'SUPER_ROLE'
+    LEFT JOIN role_sets cs ON cs.super_role_id = c.role_id AND c.role_type = 'SUPER_ROLE'
+    LEFT JOIN snapshot_role_sets ss ON ss.super_role_id = s.role_id AND s.role_type = 'SUPER_ROLE'
+    LEFT JOIN member_diff md ON md.super_role_id = cs.super_role_id AND md.super_role_id = ss.super_role_id
+), differences AS (
+    SELECT permission_id, match_result_status_code, diff_columns
+    FROM compared
+    WHERE match_result_status_code <> 'MISMATCH' OR cardinality(diff_columns) > 0
 )
-```
-
-### Шаг 5. Записываем результат в match_result
-
-```sql
-INSERT INTO cash_console.match_result (
-    permission_id,
-    match_date,
-    match_result_status_code,
-    diff_columns
-)
-
-SELECT
-    permission_id,
-
-    statement_timestamp(),
-
-    CASE
-        WHEN credentials_id IS NULL
-            THEN 'NOT_FOUND_IN_CREDENTIALS'
-
-        WHEN snapshot_id IS NULL
-            THEN 'NOT_FOUND_IN_SNAPSHOT'
-
-        WHEN cardinality(diff_columns) = 0
-            THEN 'SUCCESS'
-
-        ELSE 'MISMATCH'
-    END,
-
-    diff_columns
-
-FROM compared;
-```
-
-**Все пять блоков выше являются частями одного SQL-запроса.** Их нужно последовательно объединить в один SQL-файл.
-
-Технические поля `date_created`, `date_modified` я исключил из сверки. Сравнение `event_date` оставил. Запрос составлен по вашим скриншотам, без выполнения на реальной БД.
-
----
-
-## 4. Можно ли сделать SQL более компактным?
-
-Да. Мне, например, не очень нравится большое количество повторяющихся `CASE WHEN`. В PostgreSQL есть более лаконичная конструкция через `VALUES` и `LATERAL`.
-
-Вместо:
-
-```sql
-array_remove(
-    ARRAY[
-        CASE WHEN c.role_id IS DISTINCT FROM s.role_id
-            THEN 'representative_permission.role_id'
-        END,
-
-        CASE WHEN c.role_type IS DISTINCT FROM s.role_type
-            THEN 'representative_permission.role_type'
-        END
-    ],
-    NULL
-)
-```
-
-Можно написать:
-
-```sql
-ARRAY(
-    SELECT column_name
-    FROM (
-        VALUES
-            (
-                'representative_permission.role_id',
-                c.role_id IS DISTINCT FROM s.role_id
-            ),
-            (
-                'representative_permission.role_type',
-                c.role_type IS DISTINCT FROM s.role_type
-            ),
-            (
-                'representative_permission.date_valid_from',
-                c.date_valid_from IS DISTINCT FROM s.date_valid_from
-            ),
-            (
-                'representative_permission.date_valid_to',
-                c.date_valid_to IS DISTINCT FROM s.date_valid_to
-            ),
-            (
-                'representative.member_sign_lock',
-                c.member_sign_lock IS DISTINCT FROM s.member_sign_lock
-            ),
-            (
-                'representative_account.lock_sign',
-                c.lock_sign IS DISTINCT FROM s.lock_sign
-            )
-    ) AS diff(column_name, is_different)
-    WHERE is_different
-) AS diff_columns
-```
-
-Либо отформатировать ещё компактнее:
-
-```sql
-ARRAY(
-    SELECT field
-    FROM (
-        VALUES
-            ('representative.person_id',          c.person_id IS DISTINCT FROM s.person_id),
-            ('representative.organization_id',    c.organization_id IS DISTINCT FROM s.organization_id),
-            ('representative.relation_type',      c.relation_type IS DISTINCT FROM s.relation_type),
-            ('representative.member_sign_lock',   c.member_sign_lock IS DISTINCT FROM s.member_sign_lock),
-            ('representative.guid',               c.representative_guid IS DISTINCT FROM s.representative_guid),
-            ('representative_account.lock_sign',  c.lock_sign IS DISTINCT FROM s.lock_sign),
-            ('representative_account.guid',       c.account_guid IS DISTINCT FROM s.account_guid)
-    ) AS diff(field, changed)
-    WHERE changed
-) AS diff_columns
-```
-
-Такой вариант удобнее поддерживать. При появлении нового сравниваемого поля нужно добавить одну строку.
-
-При этом сравниваются непосредственно исходные типы данных — `uuid`, `bigint`, `boolean`, `timestamp`, `varchar`. Приведения всех значений к строкам нет.
-
-По производительности оба варианта стоит проверить через `EXPLAIN ANALYZE` на ваших объёмах.
-
-## 5. Что останется в Java
-
-Я бы положил запрос в отдельный файл:
-
-```text
-src/main/resources/sql/match-permissions.sql
-```
-
-И выполнял его через `JdbcTemplate`.
-
-```java
-@Repository
-public class PermissionMatchRepository {
-
-    private final JdbcTemplate jdbcTemplate;
-    private final String matchSql;
-
-    public PermissionMatchRepository(
-            JdbcTemplate jdbcTemplate,
-            @Value("classpath:sql/match-permissions.sql")
-            Resource resource
-    ) throws IOException {
-
-        this.jdbcTemplate = jdbcTemplate;
-
-        this.matchSql = resource.getContentAsString(
-            StandardCharsets.UTF_8
-        );
-    }
-
-    public int executeMatch() {
-        return jdbcTemplate.update(matchSql);
-    }
-}
-```
-
-Сервис:
-
-```java
-@Service
-@RequiredArgsConstructor
-public class PermissionMatchService {
-
-    private final PermissionMatchRepository repository;
-
-    @Transactional
-    public int matchPermissions() {
-        return repository.executeMatch();
-    }
-}
-```
-
-Метод вернёт количество записанных результатов сверки, включая успешные.
-
-При повторном запуске нужно предусмотреть замену предыдущих результатов либо хранение истории с идентификатором запуска.
-
-## 6. Маппинг массива PostgreSQL в Java
-
-Для Hibernate 6:
-
-```java
-@JdbcTypeCode(SqlTypes.ARRAY)
-@Column(name = "diff_columns", columnDefinition = "text[]")
-private String[] diffColumns;
-```
-
-В DTO для фронта можно использовать:
-
-```java
-public record MatchResultDto(
-    UUID id,
-    Long permissionId,
-    OffsetDateTime matchDate,
-    String matchResultStatusCode,
-    List<String> diffColumns
-) {
-}
-```
-
-Фронт получит, например:
-
-```json
-{
-  "permissionId": 1003,
-  "matchResultStatusCode": "MISMATCH",
-  "diffColumns": [
-    "representative.member_sign_lock",
-    "representative_permission.role_id",
-    "representative_account.lock_sign"
-  ]
-}
-```
-
-## 7. Что бы я рекомендовал именно для вашего случая
-
-Я бы остановился на следующей реализации:
-
-| Компонент | Решение |
-|---|---|
-| Место выполнения сверки | PostgreSQL |
-| Единица сверки | `representative_permission.id` |
-| Сопоставление полномочий | `FULL OUTER JOIN` |
-| Сравнение полей | `IS DISTINCT FROM` |
-| Сравнение состава суперролей | `array_agg` с сортировкой |
-| Формирование списка расхождений | `ARRAY` + `CASE WHEN` |
-| Хранение расхождений | `text[]` |
-| Сохранение результатов | `INSERT INTO ... SELECT` |
-| Количество обращений из Java для сверки | 1 |
-| Дополнительные представления | Не требуются |
-| Хранимые функции | Не требуются |
-| JSONB | Не требуется |
-
-**Единственный момент, который я бы ещё уточнил перед окончательной реализацией, — нужно ли вам вообще сравнивать справочники `representative_role`, `representative_super_role` и состав суперролей?**
-
-Например, если у роли изменилось только поле `description`, а сама роль назначена 100 000 полномочий, то приведённый запрос сформирует 100 000 результатов `MISMATCH`.
-
-Если по бизнес-требованиям необходимо сравнивать только назначенные полномочия, их представителей, счета, идентификаторы ролей и сроки действия, то запрос можно существенно упростить, исключив из него сравнение справочников.
-
-
-
-
-
-
----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-
-Готовый Liquibase-скрипт в формате SQL для PostgreSQL.
-
-:chatgpt-content-reference{index="0"}[20261224-create-match-result.sql](sandbox:/mnt/data/20261224-create-match-result.sql)
-
-```sql
---liquibase formatted sql
-
---changeset cash-console:20261224-01-create-match-result dbms:postgresql
-
-CREATE TABLE cash_console.match_result
-(
-    id                       int8 GENERATED BY DEFAULT AS IDENTITY,
-    permission_id            int8 NOT NULL,
-    match_date               timestamptz NOT NULL DEFAULT statement_timestamp(),
-    match_result_status_code varchar(50) NOT NULL,
-    diff_columns             text[] NOT NULL DEFAULT ARRAY[]::text[],
-
-    CONSTRAINT pk_match_result
-        PRIMARY KEY (id),
-
-    CONSTRAINT fk_match_result_status
-        FOREIGN KEY (match_result_status_code)
-            REFERENCES cash_console.match_result_status (code)
-);
-
-CREATE INDEX idx_match_result_permission_id
-    ON cash_console.match_result (permission_id);
-
---rollback DROP TABLE cash_console.match_result;
-```
-
-В файле также добавлены комментарии к таблице и колонкам.
-
-**Что предусмотрено:**
-
-- `id` — `int8` с автоматической генерацией.
-- `permission_id` — `int8`, согласно исходной таблице.
-- `match_date` — дата и время начала выполнения запроса сверки.
-- `diff_columns` — массив строк, по умолчанию пустой.
-- Внешний ключ на справочник статусов.
-- Индекс для поиска результатов по полномочию.
-- Rollback для Liquibase.
-- Без JSONB.
-
-Внешний ключ на `permission_id` намеренно не добавлял, поскольку полномочие может отсутствовать в одной из схем, и это тоже является результатом сверки.
-
-Скрипт предполагает, что `cash_console.match_result_status` уже создана и `code` является первичным или уникальным ключом. На БД миграцию не запускал.
+SELECT permission_id, match_result_status_code, diff_columns
+FROM differences
+ORDER BY permission_id;
