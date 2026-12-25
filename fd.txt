@@ -107,4 +107,9 @@ WITH role_sets AS (
 INSERT INTO cash_console.match_result (permission_id, match_result_status_code, diff_columns)
 SELECT permission_id, match_result_status_code, diff_columns
 FROM differences
+on conflict (permission_id)
+do update set
+match_date = excluded.match_date,
+match_result_status_code = excluded.match_result_status_code,
+diff_columns=excluded.diff_columns
 RETURNING permission_id, match_result_status_code, diff_columns;
