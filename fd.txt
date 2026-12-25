@@ -1,115 +1,164 @@
-WITH role_sets AS (
-    SELECT super_role_id, array_agg(role_id ORDER BY role_id) AS role_ids
-    FROM credentials.representative_permission_role2superrole
-    GROUP BY super_role_id
-), snapshot_role_sets AS (
-    SELECT super_role_id, array_agg(role_id ORDER BY role_id) AS role_ids
-    FROM cash_console.representative_permission_role2superrole
-    GROUP BY super_role_id
-), shared_roles AS (
-    SELECT super_role_id, role_id
-    FROM credentials.representative_permission_role2superrole
-    INTERSECT
-    SELECT super_role_id, role_id
-    FROM cash_console.representative_permission_role2superrole
-), member_diff AS (
-    SELECT m.super_role_id,
-           bool_or(r.role_id IS DISTINCT FROM t.role_id) AS missing_role,
-           bool_or(r.code IS DISTINCT FROM t.code) AS code_diff,
-           bool_or(r.description IS DISTINCT FROM t.description) AS description_diff
-    FROM shared_roles m
-    LEFT JOIN credentials.representative_role r ON r.role_id = m.role_id
-    LEFT JOIN cash_console.representative_role t ON t.role_id = m.role_id
-    GROUP BY m.super_role_id
-), compared AS (
-    SELECT COALESCE(c.id, s.id) AS permission_id,
-           CASE
-               WHEN c.id IS NULL THEN 'NOT_FOUND_IN_CREDENTIALS'
-               WHEN s.id IS NULL THEN 'NOT_FOUND_IN_SNAPSHOT'
-               ELSE 'MISMATCH'
-           END AS match_result_status_code,
-           CASE WHEN c.id IS NULL OR s.id IS NULL THEN ARRAY[]::text[]
-           ELSE ARRAY(
-               SELECT d.field_name
-               FROM (VALUES
-                   ('representative_permission.representative_id',
-                    c.representative_id IS DISTINCT FROM s.representative_id),
-                   ('representative_permission.representative_account_id',
-                    c.representative_account_id IS DISTINCT FROM s.representative_account_id),
-                   ('representative_permission.role_id',
-                    c.role_id IS DISTINCT FROM s.role_id),
-                   ('representative_permission.role_type',
-                    c.role_type IS DISTINCT FROM s.role_type),
-                   ('representative_permission.date_valid_from',
-                    c.date_valid_from IS DISTINCT FROM s.date_valid_from),
-                   ('representative_permission.date_valid_to',
-                    c.date_valid_to IS DISTINCT FROM s.date_valid_to),
-                   ('representative_permission.event_date',
-                    c.event_date IS DISTINCT FROM s.event_date),
-                   ('representative.id',
-                    cp.id IS DISTINCT FROM sp.id),
-                   ('representative.person_id',
-                    cp.person_id IS DISTINCT FROM sp.person_id),
-                   ('representative.organization_id',
-                    cp.organization_id IS DISTINCT FROM sp.organization_id),
-                   ('representative.relation_type',
-                    cp.relation_type IS DISTINCT FROM sp.relation_type),
-                   ('representative.member_sign_lock',
-                    cp.member_sign_lock IS DISTINCT FROM sp.member_sign_lock),
-                   ('representative.guid',
-                    cp.guid IS DISTINCT FROM sp.guid),
-                   ('representative_account.id',
-                    ca.id IS DISTINCT FROM sa.id),
-                   ('representative_account.account_number',
-                    ca.account_number IS DISTINCT FROM sa.account_number),
-                   ('representative_account.lock_sign',
-                    ca.lock_sign IS DISTINCT FROM sa.lock_sign),
-                   ('representative_account.guid',
-                    ca.guid IS DISTINCT FROM sa.guid),
-                   ('representative_role.role_id',
-                    cr.role_id IS DISTINCT FROM sr.role_id OR md.missing_role),
-                   ('representative_role.code',
-                    cr.code IS DISTINCT FROM sr.code OR md.code_diff),
-                   ('representative_role.description',
-                    cr.description IS DISTINCT FROM sr.description OR md.description_diff),
-                   ('representative_super_role.super_role_id',
-                    cu.super_role_id IS DISTINCT FROM su.super_role_id),
-                   ('representative_super_role.code',
-                    cu.code IS DISTINCT FROM su.code),
-                   ('representative_super_role.description',
-                    cu.description IS DISTINCT FROM su.description),
-                   ('representative_permission_role2superrole.role_id',
-                    cs.role_ids IS DISTINCT FROM ss.role_ids)
-               ) AS d(field_name, changed)
-               WHERE d.changed
-               ORDER BY d.field_name
-           ) END AS diff_columns
+WITH compared AS (
+    SELECT
+        COALESCE(c.id, s.id) AS permission_id,
+
+        CASE
+            WHEN c.id IS NULL THEN 'NOT_FOUND_IN_CREDENTIALS'
+            WHEN s.id IS NULL THEN 'NOT_FOUND_IN_SNAPSHOT'
+            ELSE 'MISMATCH'
+        END AS match_result_status_code,
+
+        CASE
+            WHEN c.id IS NULL OR s.id IS NULL
+                THEN CAST(ARRAY[] AS text[])
+
+            ELSE ARRAY(
+                SELECT d.field_name
+                FROM (
+                    VALUES
+                        -- representative_permission
+
+                        ('representative_permission.representative_id',
+                         c.representative_id IS DISTINCT FROM s.representative_id),
+
+                        ('representative_permission.representative_account_id',
+                         c.representative_account_id IS DISTINCT FROM s.representative_account_id),
+
+                        ('representative_permission.role_id',
+                         c.role_id IS DISTINCT FROM s.role_id),
+
+                        ('representative_permission.role_type',
+                         c.role_type IS DISTINCT FROM s.role_type),
+
+                        ('representative_permission.date_valid_from',
+                         c.date_valid_from IS DISTINCT FROM s.date_valid_from),
+
+                        ('representative_permission.date_valid_to',
+                         c.date_valid_to IS DISTINCT FROM s.date_valid_to),
+
+                        ('representative_permission.event_date',
+                         c.event_date IS DISTINCT FROM s.event_date),
+
+                        -- representative
+
+                        ('representative.id',
+                         cp.id IS DISTINCT FROM sp.id),
+
+                        ('representative.person_id',
+                         cp.person_id IS DISTINCT FROM sp.person_id),
+
+                        ('representative.organization_id',
+                         cp.organization_id IS DISTINCT FROM sp.organization_id),
+
+                        ('representative.relation_type',
+                         cp.relation_type IS DISTINCT FROM sp.relation_type),
+
+                        ('representative.member_sign_lock',
+                         cp.member_sign_lock IS DISTINCT FROM sp.member_sign_lock),
+
+                        ('representative.guid',
+                         cp.guid IS DISTINCT FROM sp.guid),
+
+                        -- representative_account
+
+                        ('representative_account.id',
+                         ca.id IS DISTINCT FROM sa.id),
+
+                        ('representative_account.account_number',
+                         ca.account_number IS DISTINCT FROM sa.account_number),
+
+                        ('representative_account.lock_sign',
+                         ca.lock_sign IS DISTINCT FROM sa.lock_sign),
+
+                        ('representative_account.guid',
+                         ca.guid IS DISTINCT FROM sa.guid)
+
+                ) AS d(field_name, changed)
+
+                WHERE d.changed
+                ORDER BY d.field_name
+            )
+        END AS diff_columns
+
     FROM credentials.representative_permission c
-    FULL OUTER JOIN cash_console.representative_permission s ON s.id = c.id
-    LEFT JOIN credentials.representative cp ON cp.id = c.representative_id
-    LEFT JOIN cash_console.representative sp ON sp.id = s.representative_id
-    LEFT JOIN credentials.representative_account ca ON ca.id = c.representative_account_id
-    LEFT JOIN cash_console.representative_account sa ON sa.id = s.representative_account_id
-    LEFT JOIN credentials.representative_role cr ON cr.role_id = c.role_id AND c.role_type = 'ROLE'
-    LEFT JOIN cash_console.representative_role sr ON sr.role_id = s.role_id AND s.role_type = 'ROLE'
-    LEFT JOIN credentials.representative_super_role cu
-        ON cu.super_role_id = c.role_id AND c.role_type = 'SUPER_ROLE'
-    LEFT JOIN cash_console.representative_super_role su
-        ON su.super_role_id = s.role_id AND s.role_type = 'SUPER_ROLE'
-    LEFT JOIN role_sets cs ON cs.super_role_id = c.role_id AND c.role_type = 'SUPER_ROLE'
-    LEFT JOIN snapshot_role_sets ss ON ss.super_role_id = s.role_id AND s.role_type = 'SUPER_ROLE'
-    LEFT JOIN member_diff md ON md.super_role_id = cs.super_role_id AND md.super_role_id = ss.super_role_id
-), differences AS (
-    SELECT permission_id, match_result_status_code, diff_columns
-    FROM compared
-    WHERE match_result_status_code <> 'MISMATCH' OR cardinality(diff_columns) > 0
+
+    FULL OUTER JOIN cash_console.representative_permission s
+        ON s.id = c.id
+
+    LEFT JOIN credentials.representative cp
+        ON cp.id = c.representative_id
+
+    LEFT JOIN cash_console.representative sp
+        ON sp.id = s.representative_id
+
+    LEFT JOIN credentials.representative_account ca
+        ON ca.id = c.representative_account_id
+
+    LEFT JOIN cash_console.representative_account sa
+        ON sa.id = s.representative_account_id
+
+    WHERE c.id IS NULL
+       OR s.id IS NULL
+
+       OR ROW(
+            c.representative_id,
+            c.representative_account_id,
+            c.role_id,
+            c.role_type,
+            c.date_valid_from,
+            c.date_valid_to,
+            c.event_date,
+
+            cp.id,
+            cp.person_id,
+            cp.organization_id,
+            cp.relation_type,
+            cp.member_sign_lock,
+            cp.guid,
+
+            ca.id,
+            ca.account_number,
+            ca.lock_sign,
+            ca.guid
+
+       ) IS DISTINCT FROM ROW(
+            s.representative_id,
+            s.representative_account_id,
+            s.role_id,
+            s.role_type,
+            s.date_valid_from,
+            s.date_valid_to,
+            s.event_date,
+
+            sp.id,
+            sp.person_id,
+            sp.organization_id,
+            sp.relation_type,
+            sp.member_sign_lock,
+            sp.guid,
+
+            sa.id,
+            sa.account_number,
+            sa.lock_sign,
+            sa.guid
+       )
 )
-INSERT INTO cash_console.match_result (permission_id, match_result_status_code, diff_columns)
-SELECT permission_id, match_result_status_code, diff_columns
-FROM differences
-on conflict (permission_id)
-do update set
-match_date = excluded.match_date,
-match_result_status_code = excluded.match_result_status_code,
-diff_columns=excluded.diff_columns
-RETURNING permission_id, match_result_status_code, diff_columns;
+
+INSERT INTO cash_console.match_result (
+    permission_id,
+    match_date,
+    match_result_status_code,
+    diff_columns
+)
+SELECT
+    permission_id,
+    statement_timestamp(),
+    match_result_status_code,
+    diff_columns
+FROM compared
+
+ON CONFLICT (permission_id)
+DO UPDATE SET
+    match_date = EXCLUDED.match_date,
+    match_result_status_code = EXCLUDED.match_result_status_code,
+    diff_columns = EXCLUDED.diff_columns;
